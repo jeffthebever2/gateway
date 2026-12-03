@@ -46,15 +46,24 @@ test("TLS 1.2 from a modern browser name adds points", () => {
   assert.equal(b.score - a.score, 10);
 });
 
-test("allowed requests are sampled and repeated blocks are thinned, keeping totals", () => {
+test("benign allowed requests are sampled and security incidents are retained", () => {
   let allowWeight = 0;
   for (let i = 0; i < 20000; i++) allowWeight += d1Weight({ action: "allow", ip: "1.2.3.4", host: "x" });
   assert.ok(Math.abs(allowWeight - 20000) < 2000, "sampled allow total within 10%: " + allowWeight);
   let rows = 0, blockWeight = 0;
   for (let i = 0; i < 105; i++) { const w = d1Weight({ action: "block", ip: "5.6.7.8", host: "y" }); if (w) rows++; blockWeight += w; }
-  assert.equal(rows, 15);
+  assert.equal(rows, 105, "every repeated block retains its own record");
   assert.equal(blockWeight, 105);
-  assert.equal(d1Weight({ action: "challenge", ip: "5.6.7.8", host: "y" }), 1);
+  const realRandom = Math.random;
+  Math.random = () => 0.99; // Benign traffic would not be sampled on this draw.
+  try {
+    for (const decision of ["block", "challenge", "rate-limit", "reject", "error"]) {
+      assert.equal(d1Weight({ action: decision, ip: "5.6.7.8", host: "y" }), 1, decision);
+      assert.equal(d1Weight({ action: "decoy", detector_decision: decision, ip: "5.6.7.8", host: "y" }), 1, "decoy with " + decision);
+    }
+    assert.equal(d1Weight({ action: "allow", suspicious: 1, ip: "5.6.7.8", host: "y" }), 1, "suspicious allow retains evidence");
+    assert.equal(d1Weight({ action: "allow", ip: "5.6.7.8", host: "y" }), 0, "benign allow remains sampled");
+  } finally { Math.random = realRandom; }
 });
 
 test("header snapshot keeps only what the scorer reads", () => {
@@ -66,18 +75,45 @@ test("header snapshot keeps only what the scorer reads", () => {
   assert.equal(snap.authorization, undefined);
 });
 
-test("worker fails open when the handler throws", async () => {
-  const realFetch = globalThis.fetch, realHandle = gateway.handle;
-  let passed = false;
-  globalThis.fetch = async () => new Response("origin");
-  gateway.handle = async () => { throw new Error("boom"); };
+test("handler failures return local errors without origin fallback or retries", async () => {
+  const realFetch = globalThis.fetch, realHandle = gateway.handle, realError = console.error;
+  let originCalls = 0, passThroughCalls = 0;
+  const points = [];
+  const env = { DASH_HOST: "gw.example", REQ: { writeDataPoint(point) { points.push(point); } } };
+  const ctx = { passThroughOnException() { passThroughCalls++; }, waitUntil() {} };
+  const errors = () => points.filter((point) => point.blobs?.[2] === "error");
+  globalThis.fetch = async () => { originCalls++; return new Response("origin"); };
+  console.error = () => {};
+  gateway.handle = async () => { throw new Error("before-origin failure"); };
   try {
-    const res = await gateway.fetch(new Request("https://scotthome.xyz/"), { DASH_HOST: "gw.example" }, { passThroughOnException() { passed = true; }, waitUntil() {} });
-    assert.equal(await res.text(), "origin");
-    assert.ok(passed, "passThroughOnException was set");
-    const dash = await gateway.fetch(new Request("https://gw.example/"), { DASH_HOST: "gw.example" }, { passThroughOnException() {}, waitUntil() {} });
+    const res = await gateway.fetch(new Request("https://scotthome.xyz/"), env, ctx);
+    assert.equal(res.status, 503);
+    assert.match(await res.text(), /Security checks temporarily unavailable/);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("retry-after"), "30");
+    assert.equal(originCalls, 0, "a failed check must not forward to the origin");
+    assert.equal(passThroughCalls, 0, "the platform must not bypass a failed handler");
+    assert.equal(errors().at(-1).doubles[9], 0, "error evidence records no origin contact");
+
+    const dash = await gateway.fetch(new Request("https://gw.example/"), env, ctx);
     assert.equal(dash.status, 500);
-  } finally { globalThis.fetch = realFetch; gateway.handle = realHandle; }
+    assert.equal(dash.headers.get("cache-control"), "no-store");
+    assert.equal(originCalls, 0, "a dashboard error has no origin fallback");
+    assert.equal(passThroughCalls, 0);
+
+    gateway.handle = async (request, _env, _ctx, trace) => {
+      trace.detectorDecision = "allow";
+      trace.originContacted = true;
+      await fetch(request);
+      throw new Error("after-origin failure");
+    };
+    const afterOrigin = await gateway.fetch(new Request("https://scotthome.xyz/"), env, ctx);
+    assert.equal(afterOrigin.status, 503);
+    assert.equal(originCalls, 1, "an error after origin contact must not retry or fall back");
+    assert.equal(passThroughCalls, 0);
+    assert.equal(errors().at(-1).doubles[9], 1, "a local error does not erase prior origin contact");
+    assert.equal(points.filter((point) => point.blobs?.[18] === "gateway-error-v1").length, 3, "each handler failure reaches the error counter");
+  } finally { globalThis.fetch = realFetch; gateway.handle = realHandle; console.error = realError; }
 });
 
 test("helpers", async () => {

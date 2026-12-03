@@ -4,6 +4,14 @@ A Cloudflare Worker that sits in front of agentictrader.org, scotthome.xyz, tans
 Every request is scored on threat intelligence, automation signals and behaviour, then allowed, challenged with
 Turnstile, or blocked. The dashboard is at https://gw.scotthome.xyz (behind Cloudflare Access).
 
+## Security controls from the Daybreak review
+
+Automatic AbuseIPDB reporting is enabled by `ABUSEIPDB_REPORT_ENABLED` and needs the existing `ABUSEIPDB_KEY` secret. It submits web app attack category 21 only for a public IP absent from the available local threat index and confirmed unlisted by an AbuseIPDB check, after two distinct blocked web probes in five minutes and strong direct evidence. Verified crawlers are excluded. The report shares no request content; a Durable Object caps submissions at 100/day, five per network/day, and deduplicates each IP daily. Set the flag to `false` to stop new reports. The IP detail panel displays the result for 48 hours.
+
+AbuseIPDB checks reserve a separate durable 900/day budget, with at most ten unique IPs per network/day. Costly dashboard endpoints use durable per-subject and account-wide quotas; AI analysis requires the operator account and a same-origin request. They return 503 if quota storage is unavailable. Feed promotion quarantines oversized, broad or abruptly changed supplier data and keeps a recent validated copy. `autonet:` records are observe-only; automatic blocks apply to the actual offending IP.
+
+The IP panel fills missing location/network fields from IPWho.is and shows RDAP network registration separately, including the source of each field. RDAP registration country is never treated as a physical location.
+
 ## Layout
 
 | Path | What it is |
@@ -58,6 +66,10 @@ block page, the Access issuer and audience, Turnstile site keys). Secrets are se
 
 `npx wrangler secret put NAME` sets one. Secrets survive deploys.
 
+Cookie signing requires a nonempty string `COOKIE_SECRET`. Missing, blank or non-string values cannot validate or
+issue clearance. Verification endpoints fail locally before contacting Turnstile when their signing or verification
+configuration is invalid. Optional device cookies and invisible verification injection remain off until configured.
+
 ## GitHub setup
 
 Add a repository secret `CLOUDFLARE_API_TOKEN` (Settings → Secrets and variables → Actions) with an API token that has:
@@ -70,15 +82,56 @@ nothing deploys without a click.
 
 ## Monitoring
 
-- Every 30 minutes the Worker writes a heartbeat (`health:cron` in KV) with the fail-open error count and a 24-hour
-  accuracy summary, and texts you if 5 or more requests failed open in 30 minutes.
+- Every 30 minutes the Worker writes a heartbeat (`health:cron` in KV) with the gateway error count and a 24-hour
+  accuracy summary, and texts you if 5 or more handler errors occurred in 30 minutes. Failed checks return local
+  errors; this counter no longer means traffic was passed through.
 - The **Health** workflow reads that heartbeat hourly and fails, which makes GitHub email you, if it is missing, more
-  than 75 minutes old, or reports fail-open errors.
+  than 75 minutes old, or reports gateway errors.
+- Routine allowed traffic in D1 remains a weighted sample. Security incidents, including blocks, challenges,
+  rejections, rate limits, errors and suspicious requests, retain an individual record. The recorded decision,
+  delivery and origin-contact fields distinguish a local response from an origin request.
 - **Solve rate** (solved challenges ÷ challenges) is the false-positive signal: each solve is a real person who was
   stopped. It is on the dashboard and in the heartbeat.
 
+## Request verification and client identity
+
+When a request requires a challenge, a navigation GET can receive the Turnstile page. Equivalent unverified
+non-navigation traffic receives a local 403 instead of being allowed through. Changing `Accept` or `Sec-Fetch-Mode`
+does not remove that verification requirement. Existing signed clearance and explicit override policies still apply.
+
+The deployed site policy also prohibits identified automated clients, including verified search crawlers. That
+decision runs before clearance endpoints, detector pauses, cached assets and decoy selection. Explicit operator
+allow overrides and the narrowly scoped certificate-validation path retain their defined exceptions. Verification
+identifies a crawler; it does not grant permission to crawl these sites. Machine-discovery and trap probe routes
+remain checked when behavioral scoring is paused.
+
+Client identity is resolved before IP-based policy, rate state, clearance verification or origin forwarding. The
+Worker validates Cloudflare runtime `request.cf` metadata and a single canonical `CF-Connecting-IP` address. It rejects
+missing or malformed identities and Cloudflare's shared cross-zone Worker address; IPv6 aliases and IPv4-mapped IPv6
+use consistent policy keys. Dashboard IP inputs use the same canonical form.
+
+`request.cf` is runtime context, not cryptographic attestation. A local adapter or Miniflare setup can synthesize it.
+Such an adapter must derive client identity from its trusted socket or authenticated proxy context, overwrite incoming
+client-IP headers, and create runtime metadata itself. Copying caller-supplied headers into a synthetic trusted request
+is unsafe. There is no HTTP-header development bypass. Same-zone Worker scripts remain inside the operator-controlled
+trust boundary; cross-zone service callers need an explicit authenticated integration.
+
 ## Behaviour on failure
 
-If the Worker throws, the request is passed to the site unscored (fail open) and the error is counted. The dashboard
-host returns a 500 instead, since it has no site behind it. This keeps an outage in the gateway from taking the four
-domains down, at the cost of letting traffic through unscored while it lasts.
+If the handler throws before contacting the origin, public requests receive a local 503 and dashboard requests receive
+500. Error responses use `Cache-Control: no-store` and `Retry-After: 30`. The Worker does not enable platform
+pass-through or make an automatic origin fallback request, so failed security checks cannot silently forward traffic.
+
+A failure after an origin request has already started still returns a local error without retrying the origin. Its
+telemetry preserves that origin contact; an error response alone does not prove the origin was never reached.
+
+## Dashboard fragment integrity
+
+The custom dashboard loads eight executable HTML fragments from KV. Their exact SHA-256 digests are pinned in
+`DASH_FRAGMENT_SHA256` in Worker source. All eight must match their assigned keys before they are joined, transformed,
+cached or served. Missing or changed fragments use the trusted built-in dashboard; Cloudflare Access authentication
+still applies. An already verified page may remain in the in-memory cache for up to 60 seconds.
+
+An intentional dashboard update must review the fragment bytes and update the corresponding Worker digests in the
+same release. Do not normalize whitespace before hashing. During a mixed or incomplete rollout the built-in page is
+expected; never disable the integrity check to make an unreviewed KV update appear.
