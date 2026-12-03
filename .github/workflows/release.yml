@@ -1,0 +1,39 @@
+# Manual release. Pick how much traffic the new version gets; 100 makes it the only version.
+# Start at 10, watch the dashboard and the Health workflow, then run again with 100. Roll back with the Rollback workflow.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      traffic:
+        description: Percent of traffic for the new version
+        type: choice
+        options: ["10", "50", "100"]
+        default: "10"
+concurrency: { group: release, cancel-in-progress: false }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm test
+      - name: Apply database migrations
+        run: npx wrangler d1 migrations apply threat-gateway --remote
+      - name: Full release
+        if: inputs.traffic == '100'
+        run: npx wrangler deploy --message "release ${GITHUB_SHA::7}"
+      - name: Staged release
+        if: inputs.traffic != '100'
+        run: |
+          set -euo pipefail
+          OLD=$(npx wrangler deployments status --json | jq -r '.versions[0].version_id')
+          NEW=$(npx wrangler versions upload --message "release ${GITHUB_SHA::7}" 2>&1 | tee /dev/stderr | grep -oE 'Worker Version ID: [0-9a-f-]+' | awk '{print $4}')
+          test -n "$OLD" && test -n "$NEW"
+          P=${{ inputs.traffic }}
+          npx wrangler versions deploy "$NEW@$P%" "$OLD@$((100-P))%" -y --message "staged ${P}% ${GITHUB_SHA::7}"
+          echo "New version $NEW now gets $P% of traffic (old $OLD keeps the rest)." >> "$GITHUB_STEP_SUMMARY"

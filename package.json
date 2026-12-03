@@ -1,0 +1,16 @@
+{
+  "name": "threat-gateway",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./test/register.mjs --test test/*.test.mjs",
+    "check": "node --check src/worker.js && wrangler deploy --dry-run --outdir .wrangler/dist",
+    "replay": "node --import ./test/register.mjs tools/replay.mjs",
+    "upload": "wrangler versions upload",
+    "deploy": "wrangler deploy"
+  },
+  "engines": { "node": ">=20" },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

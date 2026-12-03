@@ -1,0 +1,20 @@
+# Instantly put the previous version back on 100% of traffic. Optionally name a specific version ID.
+name: Rollback
+on:
+  workflow_dispatch:
+    inputs:
+      version_id:
+        description: Version to restore (blank = the one before the current)
+        required: false
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npx wrangler rollback ${{ inputs.version_id }} -y --message "rollback from GitHub"

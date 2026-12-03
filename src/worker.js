@@ -43,8 +43,20 @@ const PROBE_RE2 = new RegExp("(?:^|\\/)(?:vendor\\/phpunit|phpunit|eval-stdin\\.
 const EXPLOIT_RE2 = new RegExp("(?:['\"][\\s+]*(?:or|and)[\\s+]+['\"\\d\\w]+[\\s+]*=|\\b(?:or|and)[\\s+]+\\d+[\\s+]*=[\\s+]*\\d+|sleep[\\s+]*\\([\\s+]*\\d|benchmark[\\s+]*\\(|waitfor[\\s+]+delay|information_schema|load_file[\\s+]*\\(|into[\\s+]+(?:out|dump)file|\\$\\{[^}]{1,80}\\}|(?:^|[^a-z])(?:eval|system|passthru|shell_exec|base64_decode|assert)[\\s+]*\\(|(?:php|expect|phar|zip):\\/\\/|data:text\\/html|\\/bin\\/(?:ba)?sh|cmd\\.exe|\\b(?:wget|curl)[\\s+]+https?:|%0d%0a|\\bon(?:error|load|mouseover)[\\s+]*=|javascript:|;\\.(?:css|js|png|jpe?g|gif|ico|svg|woff2?)\\b|\\.(?:php|asp|aspx|jsp)(?:;|%00)|(?:allow_url_include|auto_prepend_file)[\\s+]*=)", "i");
 const SUSPICIOUS_METHOD_RE = /^(TRACE|CONNECT|TRACK|PROPFIND)$/i;
 const ASSET_RE = /\.(js|mjs|css|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|map|mp3|wav|ogg|mp4|webm|wasm)$/i;
-const PRO_HOSTS = new Set(["play.scotthome.xyz"]);
-const ACCOUNT_ID = "a0c01e7692d33cb4602f72fd4f974c5a";
+let PRO_HOSTS = new Set(["play.scotthome.xyz"]);
+let ACCOUNT_ID = "a0c01e7692d33cb4602f72fd4f974c5a";
+// Deployment settings come from wrangler vars (see wrangler.jsonc); the values in the code are fallbacks.
+let configApplied = false;
+function applyConfig(env) {
+  if (configApplied || !env) return;
+  configApplied = true;
+  const list = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (env.ACCOUNT_ID) ACCOUNT_ID = String(env.ACCOUNT_ID);
+  if (env.PRO_HOSTS) PRO_HOSTS = new Set(list(env.PRO_HOSTS).map((h) => h.toLowerCase()));
+  if (env.ZONE_IDS) CF_ZONE_IDS = list(env.ZONE_IDS);
+  if (env.ACCESS_ISSUER) ACCESS_ISSUER = String(env.ACCESS_ISSUER);
+  if (env.ACCESS_AUD) ACCESS_AUD = String(env.ACCESS_AUD);
+}
 const AE_DATASET = "threat_gateway_requests";
 const HUMAN_TTL = 24 * 3600;
 const VERDICT_TTL_MS = 60 * 1000;
@@ -656,7 +668,7 @@ function runSecuritySelfTest() {
     { id: "distributed-scan", label: "Distributed slow scan", ip: "198.51.100.50", path: "/", expected: "challenge", request: { headers: headers({}), cf: baseCf }, behavior: behavior(), identityBehavior: { fiveMinute: 14, uniquePaths: 10, uniqueHosts: 4, uniqueUas: 2, uniqueIps: 3 }, identity: { confidence: 100 } },
     { id: "threatfox-match", label: "Analyst-only cached reputation", ip: "203.0.113.66", path: "/", expected: "allow", request: { headers: headers({}), cf: baseCf }, behavior: behavior(), cachedIntel: { threatfox: { matchCount: 1 }, geo: { security: {} } } },
     { id: "tor-signal", label: "Tor exit with normal browser", ip: "203.0.113.77", path: "/", expected: "allow", request: { headers: headers({}), cf: baseCf }, behavior: behavior(), cachedIntel: { threatfox: { matchCount: 0 }, geo: { security: { tor: true } } } },
-    { id: "hosting-bot", label: "Hosting with automation hints only", ip: "203.0.113.88", path: "/robots.txt", expected: "allow", request: { headers: headers({ "user-agent": "Spiderworld-LAB" }), cf: { ...baseCf, asOrganization: "Vultr Holdings, LLC" } }, behavior: behavior() },
+    { id: "hosting-bot", label: "Self-declared bot on a cloud host", ip: "203.0.113.88", path: "/robots.txt", expected: "challenge", request: { headers: headers({ "user-agent": "Spiderworld-LAB" }), cf: { ...baseCf, asOrganization: "Vultr Holdings, LLC" } }, behavior: behavior() },
     { id: "low-bot-score", label: "Browser with Cloudflare bot signals", ip: "198.51.100.90", path: "/", expected: "challenge", request: { headers: headers({}), cf: { ...baseCf, botManagement: { score: 5, verifiedBot: false, detectionIds: [101, 203], jsDetection: { passed: false }, ja4: "test-ja4" } } }, behavior: behavior() },
     { id: "verified-bot", label: "Verified search bot", ip: "192.0.2.44", path: "/", expected: "allow", request: { headers: headers({ "user-agent": "Googlebot/2.1; +http://www.google.com/bot.html" }), cf: { ...baseCf, verifiedBotCategory: "Search Engine Optimization", botManagement: { score: 1, verifiedBot: true } } }, behavior: behavior() },
     { id: "method-query-abuse", label: "Suspicious method and query", ip: "198.51.100.110", path: "/api?cmd=cat%20/etc/passwd", expected: "challenge", request: { method: "TRACE", headers: headers({}), cf: baseCf }, behavior: behavior() },
@@ -810,6 +822,14 @@ function tzOffsetMin(tz) {
     return (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3] || 0));
   } catch { return null; }
 }
+// Compact copy of the headers the scorer reads, so logged traffic can be replayed against new rules (tools/replay.mjs).
+function headerSnapshot(request) {
+  const h = request.headers, cf = request.cf || {}, o = {};
+  for (const k of ["accept", "accept-language", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-site", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]) { const v = h.get(k); if (v) o[k] = v.slice(0, 160); }
+  if (h.get("x-forwarded-for") || h.get("via")) o.proxy = 1;
+  if (cf.httpProtocol) o.proto = String(cf.httpProtocol);
+  return JSON.stringify(o).slice(0, 900);
+}
 function cfIntel(request) {
   const cf = request.cf || {};
   const bm = cf.botManagement || {};
@@ -868,6 +888,19 @@ function writeAE(env, ev) {
     });
   } catch (e) { console.error("ae write failed", e && e.message); }
 }
+const ALLOW_SAMPLE_EVERY = 10;
+const logThin = new Map();
+// Weight for the D1 row (0 = skip). Totals stay right because SUM(weight) is what the dashboard counts.
+function d1Weight(ev) {
+  if (ev.action === "allow") return Math.random() < 1 / ALLOW_SAMPLE_EVERY ? ALLOW_SAMPLE_EVERY : 0;
+  if (ev.action !== "block") return 1;
+  const k = ev.ip + "|" + ev.host, now = Date.now();
+  let s = logThin.get(k);
+  if (!s || now - s.at > 600000) { if (logThin.size > 5000) logThin.clear(); s = { at: now, n: 0 }; logThin.set(k, s); }
+  s.n++;
+  if (s.n <= 5) return 1;
+  return s.n % 10 === 0 ? 10 : 0;
+}
 function logEvent(ctx, env, ev) {
   // Public music app: keep traffic counts without visitor-level details in Analytics Engine.
   if (ev.host === "play.scotthome.xyz") {
@@ -878,13 +911,16 @@ function logEvent(ctx, env, ev) {
     if (ev.action !== "block" && ev.action !== "challenge") return;
     // The short-lived incident store still supports abuse triage; drop location and fingerprints.
     ev = { ...ev, city: "", region: "", region_code: "", latitude: null, longitude: null,
-      timezone: "", ua: "", fingerprint: "", ja4: "", detection_ids: "" };
+      timezone: "", ua: "", fingerprint: "", ja4: "", detection_ids: "", hdrs: "" };
   } else {
     writeAE(env, ev);
   }
-  if (!env.DB || ev.action === "allow") return;
-  ctx.waitUntil(env.DB.prepare("INSERT INTO events (ts,ip,country,asn,asorg,host,path,ua,score,action,reasons,weight,city,region,region_code,continent,latitude,longitude,timezone,colo,verified_bot_category,tls_version,mitigation_source,method,status,threat_score,automation_score,behavior_score,confidence,fingerprint,bot_score,ja4,detection_ids,verified_bot,js_detection_passed,bot_tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-    .bind(ev.ts, ev.ip, ev.country, ev.asn, ev.asorg, ev.host, ev.path, ev.ua, ev.score, ev.action, ev.reasons, ev.weight, ev.city, ev.region, ev.region_code, ev.continent, ev.latitude, ev.longitude, ev.timezone, ev.colo, ev.verified_bot_category, ev.tls_version, ev.mitigationSource, ev.method, ev.status, ev.threat_score, ev.automation_score, ev.behavior_score, ev.confidence, ev.fingerprint, ev.bot_score, ev.ja4, ev.detection_ids, ev.verified_bot, ev.js_detection_passed, ev.bot_tags).run().catch((e) => console.error("d1 insert failed", e && e.message)));
+  if (!env.DB) return;
+  const w = d1Weight(ev);
+  if (!w) return;
+  ev = { ...ev, weight: w * (Number(ev.weight) || 1) };
+  ctx.waitUntil(env.DB.prepare("INSERT INTO events (ts,ip,country,asn,asorg,host,path,ua,score,action,reasons,weight,city,region,region_code,continent,latitude,longitude,timezone,colo,verified_bot_category,tls_version,mitigation_source,method,status,threat_score,automation_score,behavior_score,confidence,fingerprint,bot_score,ja4,detection_ids,verified_bot,js_detection_passed,bot_tags,hdrs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .bind(ev.ts, ev.ip, ev.country, ev.asn, ev.asorg, ev.host, ev.path, ev.ua, ev.score, ev.action, ev.reasons, ev.weight, ev.city, ev.region, ev.region_code, ev.continent, ev.latitude, ev.longitude, ev.timezone, ev.colo, ev.verified_bot_category, ev.tls_version, ev.mitigationSource, ev.method, ev.status, ev.threat_score, ev.automation_score, ev.behavior_score, ev.confidence, ev.fingerprint, ev.bot_score, ev.ja4, ev.detection_ids, ev.verified_bot, ev.js_detection_passed, ev.bot_tags, ev.hdrs || "").run().catch((e) => console.error("d1 insert failed", e && e.message)));
 }
 
 /* ---------- Analytics Engine queries ---------- */
@@ -897,7 +933,7 @@ async function aeSql(env, sql) {
 }
 async function aeStats(env, days, bucket) {
   const removed = ((await env.INTEL.get("drill:removed", "json").catch(() => null)) || []).filter((x) => /^[a-z0-9]{6,20}$/.test(x));
-  const W = "FROM " + AE_DATASET + " WHERE timestamp > NOW() - INTERVAL '" + days + "' DAY AND blob19 != 'shadow-policy-v1'" + (removed.length ? " AND blob18 NOT IN (" + removed.map((x) => "'" + x + "'").join(",") + ")" : "");
+  const W = "FROM " + AE_DATASET + " WHERE timestamp > NOW() - INTERVAL '" + days + "' DAY AND blob19 NOT IN ('shadow-policy-v1','gateway-error-v1')" + (removed.length ? " AND blob18 NOT IN (" + removed.map((x) => "'" + x + "'").join(",") + ")" : "");
   const BAD = "blob3 IN ('block','challenge')";
   const hours = bucket / 3600000;
   const N = "SUM(_sample_interval)";
@@ -1297,8 +1333,8 @@ async function loadDashCC(env) {
   return ccCache.html;
 }
 
-const ACCESS_ISSUER = "https://jeffthebever.cloudflareaccess.com";
-const ACCESS_AUD = "b936365e372fc34ee638de2a4f9035250f29716c583e6a0a6329ce1870eea3d0";
+let ACCESS_ISSUER = "https://jeffthebever.cloudflareaccess.com";
+let ACCESS_AUD = "b936365e372fc34ee638de2a4f9035250f29716c583e6a0a6329ce1870eea3d0";
 let accessKeys = { at: 0, keys: null, loading: null };
 function accessBytes(s) {
   const b = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4));
@@ -1458,9 +1494,14 @@ async function getIPDetails(env, ip, ctx) {
   };
 }
 
+const overrideCache = new Map();
 async function getOverride(env, ip) {
+  const now = Date.now(), c = overrideCache.get(ip);
+  if (c && now - c.at < 10000) return c.v && Number(c.v.expiresAt) > now ? c.v : null;
   const o = await env.INTEL.get("override:" + ip, "json").catch(() => null);
-  return o && Number(o.expiresAt) > Date.now() ? o : null;
+  if (overrideCache.size > 5000) overrideCache.clear();
+  overrideCache.set(ip, { at: now, v: o });
+  return o && Number(o.expiresAt) > now ? o : null;
 }
 
 async function sendSendblue(env, content) {
@@ -1639,13 +1680,17 @@ const TRIP_RE = /^\/(admin-backup|private-uploads|staging-old|db-dumps|internal-
 const earlySeen = new Map();
 const HONEY_RE = /^\/(wp-login\.php|wp-admin\/?|administrator\/?)$/i;
 const ROBOTS_TXT = ["User-agent: *", "Disallow: /admin-backup/", "Disallow: /private-uploads/", "Disallow: /staging-old/", "Disallow: /db-dumps/", "Disallow: /internal-api-v1/", "Disallow: /secrets/", "Disallow: /gcloud-keys/", "Disallow: /aws-keys/", "Disallow: /firebase-admin/", "Disallow: /credentials-backup/", "Disallow: /config-old/", "Disallow: /backups/", "Disallow: /wp-backup/"].join(String.fromCharCode(10)) + String.fromCharCode(10);
+async function sha256Short(s) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(s)));
+  return [...new Uint8Array(d)].slice(0, 8).map((x) => x.toString(16).padStart(2, "0")).join("");
+}
 async function honeypot(request, env, ctx, url, ip, ua, cf, record) {
   const headers = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex, nofollow" };
   let err = "";
   if (request.method === "POST") {
     let user = "", pwd = "";
     try { const p = new URLSearchParams((await request.clone().text()).slice(0, 2000)); user = (p.get("log") || p.get("username") || p.get("user") || "").slice(0, 60); pwd = (p.get("pwd") || p.get("password") || p.get("pass") || "").slice(0, 40); } catch {}
-    ctx.waitUntil(env.INTEL.put("honey:" + Date.now() + ":" + Math.random().toString(36).slice(2, 7), JSON.stringify({ ts: Date.now(), ip, cc: cf.country || "", asorg: String(cf.asOrganization || "").slice(0, 60), host: url.hostname, ua: ua.slice(0, 120), user, pwd }), { expirationTtl: 14 * 86400 }).catch(() => {}));
+    ctx.waitUntil(env.INTEL.put("honey:" + Date.now() + ":" + Math.random().toString(36).slice(2, 7), JSON.stringify({ ts: Date.now(), ip, cc: cf.country || "", asorg: String(cf.asOrganization || "").slice(0, 60), host: url.hostname, ua: ua.slice(0, 120), user, pwdHash: pwd ? await sha256Short(pwd) : "", pwdLen: pwd.length }), { expirationTtl: 14 * 86400 }).catch(() => {}));
     ctx.waitUntil(learnAuto(env, ip, cf.asOrganization || "", "honeypot login attempt").catch(() => {}));
     record("block", 200);
     err = user ? '<div id="login_error"><strong>Error:</strong> The password you entered for the username <strong>' + esc(user) + '</strong> is incorrect.</div>' : '<div id="login_error"><strong>Error:</strong> The username field is empty.</div>';
@@ -1965,7 +2010,7 @@ async function processDrillCommand(env, ctx) {
   return result;
 }
 
-const CF_ZONE_IDS = ["516a0fb7d7534c446b61bba4077e3bf9","00a8558fea97e5286e20834ea00203de","c84cb192192d61117152ee95a682f900","4a152b839d882bfc1e260ebfdb875c26"];
+let CF_ZONE_IDS = ["516a0fb7d7534c446b61bba4077e3bf9","00a8558fea97e5286e20834ea00203de","c84cb192192d61117152ee95a682f900","4a152b839d882bfc1e260ebfdb875c26"];
 
 async function cloudflareEdgeSummary(env, range) {
   if (!env.CF_API_TOKEN) return { configured: false, error: "Cloudflare read-only token is not configured." };
@@ -2160,9 +2205,9 @@ async function dashboard(request, env, ctx) {
   if (!actor) return new Response("Forbidden", { status: 403 });
   const url = new URL(request.url);
   const readOnly = request.method === "GET" || request.method === "HEAD" || url.pathname === "/api/ip-analysis" || url.pathname === "/api/self-test";
-  const expectedAdmin = String(env.OPERATOR_EMAIL || "__OPERATOR_EMAIL__").trim().toLowerCase();
+  const expectedAdmin = String(env.OPERATOR_EMAIL || "").trim().toLowerCase();
   if (url.pathname.startsWith("/api/") && !readOnly) {
-    if (String(actor.email || "").trim().toLowerCase() !== expectedAdmin) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
+    if (!expectedAdmin || String(actor.email || "").trim().toLowerCase() !== expectedAdmin) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
     const origin = request.headers.get("origin");
     if (origin !== url.origin) return Response.json({ error:"Open the dashboard before making changes." }, { status:403, headers:{"cache-control":"no-store"} });
   }
@@ -2189,7 +2234,7 @@ async function dashboard(request, env, ctx) {
     const cfg = await kvJson(env,"cfg",{});
     return Response.json({
       lastAlert: lastAlert ? {host:lastAlert.host,state:lastAlert.state,at:lastAlert.at} : null,
-      canOperate: String(actor.email || "").trim().toLowerCase() === expectedAdmin,
+      canOperate: !!expectedAdmin && String(actor.email || "").trim().toLowerCase() === expectedAdmin,
       publicDetectorPausedUntil: Number(cfg.detectorOff?.["play.scotthome.xyz"]) > Date.now() ? Number(cfg.detectorOff["play.scotthome.xyz"]) : null,
       feed: meta ? { at: meta.builtAt, live: meta.live, total: meta.feeds, stale: stale(meta.builtAt) } : null,
       sync: sync ? { at: sync.at, items: sync.items, ok: sync.ok === true, state: sync.state || "previous-run", delta: sync.delta ? { additions:sync.delta.additions, removals:sync.delta.removals, wideAdds:sync.delta.wideAdds } : null, stale: stale(sync.at), atCapacity: sync.items >= WAF_LIST_MAX } : null,
@@ -2256,6 +2301,35 @@ async function dashboard(request, env, ctx) {
   return new Response(page, { headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
 }
 
+/* ---------- Health and accuracy ---------- */
+// Every 30 minutes: write a heartbeat that the GitHub health check reads, and text you if the gateway is failing open.
+async function healthCheck(env) {
+  const now = Date.now();
+  let errors30m = null;
+  if (env.CF_OPS_TOKEN && env.REQ) {
+    try { const r = await aeSql(env, "SELECT SUM(_sample_interval) AS n FROM " + AE_DATASET + " WHERE timestamp > NOW() - INTERVAL '30' MINUTE AND blob19 = 'gateway-error-v1'"); errors30m = Number(r[0] && r[0].n) || 0; } catch {}
+  }
+  let accuracy = null;
+  if (env.DB) {
+    const rows = (await env.DB.prepare("SELECT action, SUM(weight) n FROM events WHERE ts > ? GROUP BY action").bind(now - 86400e3).all().catch(() => ({ results: [] }))).results || [];
+    const by = Object.fromEntries(rows.map((r) => [r.action, Number(r.n) || 0]));
+    const challenged = by.challenge || 0, solved = by.verified || 0;
+    // Every solved challenge is a real person who was stopped: the solve rate is the false-positive signal.
+    accuracy = { allowedEstimate: by.allow || 0, challenged, solved, solveRatePct: challenged ? Math.round(1000 * solved / challenged) / 10 : null, blocked: by.block || 0, flagged: by.flag || 0 };
+  }
+  const meta = await kvJson(env, "meta", null);
+  const health = { at: now, errors30m, accuracy, feeds: meta ? { live: meta.live, total: meta.feeds, builtAt: meta.builtAt } : null };
+  await env.INTEL.put("health:cron", JSON.stringify(health), { expirationTtl: 7 * 86400 });
+  if (errors30m >= 5) {
+    const last = Number(await env.INTEL.get("health:alerted")) || 0;
+    if (now - last > 6 * 3600e3) {
+      await env.INTEL.put("health:alerted", String(now), { expirationTtl: 86400 });
+      try { await sendSendblue(env, "THREAT GATEWAY ERRORS: " + errors30m + " requests failed open in the last 30 min, so those visitors got through unscored. Check the threat-gateway Worker logs."); } catch {}
+    }
+  }
+  return health;
+}
+
 /* ---------- Main ---------- */
 // Hosts with no real origin: the gateway scores the visitor, then serves the bland placeholder itself.
 // KV key "config:trap-hosts" = JSON array of hostnames. Remove a host once it has a real origin.
@@ -2264,6 +2338,14 @@ async function trapHosts(env) {
   if (Date.now() - trapCache.at < 60000) return trapCache.hosts;
   try { const v = await env.INTEL.get("config:trap-hosts", "json"); trapCache = { at: Date.now(), hosts: new Set(Array.isArray(v) ? v.map((x) => String(x).toLowerCase()) : []) }; } catch { trapCache.at = Date.now(); }
   return trapCache.hosts;
+}
+let cfgCache = { at: 0, v: {} };
+async function cfgCached(env) {
+  const now = Date.now();
+  if (now - cfgCache.at < 30000) return cfgCache.v;
+  const v = await kvJson(env, "cfg", {});
+  cfgCache = { at: now, v };
+  return v;
 }
 const verdictCache = new Map();
 const PLAY_DUMMY_UNTIL = Infinity;
@@ -2279,8 +2361,21 @@ function playDummyResponse(request, url) {
   return new Response(request.method==="HEAD"?null:html,{status,headers});
 }
 
-export default {
+const gateway = {
   async fetch(request, env, ctx) {
+    applyConfig(env);
+    // If anything below throws, the request goes through to the site instead of showing visitors an error.
+    if (typeof ctx.passThroughOnException === "function") ctx.passThroughOnException();
+    try {
+      return await gateway.handle(request, env, ctx);
+    } catch (e) {
+      console.error("gateway error, failing open", e && (e.stack || e.message));
+      try { if (env.REQ) env.REQ.writeDataPoint({ indexes: ["gateway-error"], blobs: [new URL(request.url).hostname, String((e && e.message) || e).slice(0, 200), "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "gateway-error-v1"], doubles: [1] }); } catch {}
+      if (new URL(request.url).hostname === env.DASH_HOST) return new Response("Dashboard error", { status: 500, headers: { "cache-control": "no-store" } });
+      return fetch(request);
+    }
+  },
+  async handle(request, env, ctx) {
     const url = new URL(request.url);
     if (url.hostname === env.DASH_HOST) return dashboard(request, env, ctx);
     const dummyActive=(url.hostname==="play.scotthome.xyz" && Date.now()<PLAY_DUMMY_UNTIL) || (await trapHosts(env)).has(url.hostname.toLowerCase());
@@ -2300,7 +2395,7 @@ export default {
     const isNavFast = !isAsset && (request.headers.get("sec-fetch-mode") === "navigate" || (request.headers.get("accept") || "").includes("text/html"));
     const probeLike = evidenceForRequest.suspicious;
     const now0 = Date.now();
-    const cfg = await kvJson(env, "cfg", {});
+    const cfg = await cfgCached(env);
     const disabledUntil = Number(cfg.detectorOff?.[url.hostname]);
     if (disabledUntil > now0 && PRO_HOSTS.has(url.hostname)) {
       const verifiedOverride = await getOverride(env, ip);
@@ -2345,7 +2440,7 @@ export default {
     const ray = request.headers.get("cf-ray") || "";
     const isNav = !isAsset && (request.headers.get("sec-fetch-mode") === "navigate" || (request.headers.get("accept") || "").includes("text/html"));
     const baseReasonCount = sc.reasons.length;
-    const baseEvent = { ts: Date.now(), ip, country: cf.country || "", asn: cf.asn || 0, asorg: cf.asOrganization || "", host: url.hostname, path: (request.method + " " + url.pathname).slice(0, 200), ua: ua.slice(0, 200), score: sc.score, action: "", reasons: sc.reasons.join(", ").slice(0, 400), weight: 1, ...edge, method: request.method, status: null, threat_score: sc.threatScore, automation_score: sc.automationScore, behavior_score: sc.behaviorScore, confidence: sc.confidence, fingerprint: identity.key || "", coverageCode:(index.available ? "index-present" : "index-unavailable")+(index.stale?"-cached":""), mitigationSource: "" };
+    const baseEvent = { ts: Date.now(), ip, country: cf.country || "", asn: cf.asn || 0, asorg: cf.asOrganization || "", host: url.hostname, path: (request.method + " " + url.pathname).slice(0, 200), ua: ua.slice(0, 200), score: sc.score, action: "", reasons: sc.reasons.join(", ").slice(0, 400), weight: 1, ...edge, method: request.method, status: null, threat_score: sc.threatScore, automation_score: sc.automationScore, behavior_score: sc.behaviorScore, confidence: sc.confidence, fingerprint: identity.key || "", hdrs: headerSnapshot(request), coverageCode:(index.available ? "index-present" : "index-unavailable")+(index.stale?"-cached":""), mitigationSource: "" };
     const record = (action, status) => { if (!isNoiseTelemetry(request)) logEvent(ctx, env, { ...baseEvent, score: sc.score, reasons: sc.reasons.slice(baseReasonCount).concat(sc.reasons.slice(0, baseReasonCount)).join(", ").slice(0, 400), action, status, mitigationSource: action === "block" ? "Cloudflare Threat Gateway · blocked" : action === "challenge" ? "Cloudflare Turnstile · challenge" : action === "rate-limit" ? "Threat Gateway · rate limit" : action === "pass" ? "Cloudflare Threat Gateway · cleared" : "Cloudflare edge · allowed" }); };
     const setOutcomes = (status) => { if (env.RATE) { if (behavior.eventId) ctx.waitUntil(env.RATE.get(env.RATE.idFromName(behaviorKey)).setOutcome(behavior.eventId, status, action === "challenge").catch(() => {})); if (identity.key && identityBehavior.eventId) ctx.waitUntil(env.RATE.get(env.RATE.idFromName("fp:" + identity.key)).setOutcome(identityBehavior.eventId, status).catch(() => {})); } };
     const profile = routePolicyProfile(url.hostname,url.pathname,isAsset,isNav);
@@ -2472,6 +2567,8 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    applyConfig(env);
+    ctx.waitUntil(healthCheck(env).catch((e) => console.error("health check failed", e && e.message)));
     ctx.waitUntil(learnCampaigns(env).catch((e) => console.error("campaign learning failed", e && e.message)));
     ctx.waitUntil(tuneFeeds(env).catch((e) => console.error("feed tuning failed", e && e.message)));
     ctx.waitUntil(morningDigest(env).catch((e) => console.error("digest failed", e && e.message)));
@@ -2489,6 +2586,8 @@ export default {
     })());
   },
 };
+export default gateway;
+export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }

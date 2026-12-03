@@ -1,0 +1,43 @@
+// Threat gateway: scores every request to the protected domains and allows, challenges or blocks it.
+// Secrets are not in this file. Set them with `npx wrangler secret put NAME` (list in README.md).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "threat-gateway",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  "account_id": "a0c01e7692d33cb4602f72fd4f974c5a",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "*agentictrader.org/*", "zone_id": "516a0fb7d7534c446b61bba4077e3bf9" },
+    { "pattern": "*remoteconnect-chrome.dev/*", "zone_id": "00a8558fea97e5286e20834ea00203de" },
+    { "pattern": "*scotthome.xyz/*", "zone_id": "c84cb192192d61117152ee95a682f900" },
+    { "pattern": "*tansbylyla.com/*", "zone_id": "4a152b839d882bfc1e260ebfdb875c26" },
+    { "pattern": "gw.scotthome.xyz", "custom_domain": true }
+  ],
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": { "enabled": true, "head_sampling_rate": 1, "persist": true, "invocation_logs": true }
+  },
+  "ai": { "binding": "AI" },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "threat-gateway", "database_id": "0f3fc3b9-0e50-4584-8358-c3a3e5bcd0c9", "migrations_dir": "migrations" }
+  ],
+  "kv_namespaces": [{ "binding": "INTEL", "id": "9458ec5cb7c84b25b52c1adbb15dcc6d" }],
+  "durable_objects": { "bindings": [{ "name": "RATE", "class_name": "RateLimiter" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RateLimiter"] }],
+  "analytics_engine_datasets": [{ "binding": "REQ", "dataset": "threat_gateway_requests" }],
+  "vars": {
+    "DASH_HOST": "gw.scotthome.xyz",
+    "ACCOUNT_ID": "a0c01e7692d33cb4602f72fd4f974c5a",
+    "ZONE_IDS": "516a0fb7d7534c446b61bba4077e3bf9,00a8558fea97e5286e20834ea00203de,c84cb192192d61117152ee95a682f900,4a152b839d882bfc1e260ebfdb875c26",
+    "PRO_HOSTS": "play.scotthome.xyz",
+    "ACCESS_ISSUER": "https://jeffthebever.cloudflareaccess.com",
+    "ACCESS_AUD": "b936365e372fc34ee638de2a4f9035250f29716c583e6a0a6329ce1870eea3d0",
+    "TURNSTILE_SITEKEY": "0x4AAAAAAGbS8ltn9hTVnR9l",
+    "TURNSTILE_INVISIBLE_SITEKEY": "0x4AAAAAAGcv_yi_3Iwf7H6x",
+    "WAF_LIST_ID": "f7331669539549278bb41a9bc23d9471"
+  }
+}

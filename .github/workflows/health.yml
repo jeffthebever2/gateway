@@ -1,0 +1,26 @@
+# Dead-man check. The Worker writes a heartbeat every 30 minutes; this fails (and GitHub emails you)
+# if the heartbeat is missing or old, or if requests are failing open.
+name: Health
+on:
+  schedule: [{ cron: "17 * * * *" }]
+  workflow_dispatch:
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read heartbeat
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT_ID: a0c01e7692d33cb4602f72fd4f974c5a
+          KV_ID: 9458ec5cb7c84b25b52c1adbb15dcc6d
+        run: |
+          set -euo pipefail
+          body=$(curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces/$KV_ID/values/health:cron") || { echo "::error::No heartbeat found"; exit 1; }
+          echo "$body" | jq .
+          age=$(( ( $(date +%s%3N) - $(echo "$body" | jq -r .at) ) / 60000 ))
+          errs=$(echo "$body" | jq -r '.errors30m // 0')
+          echo "Heartbeat ${age} min old, ${errs} fail-open errors in 30 min" >> "$GITHUB_STEP_SUMMARY"
+          echo "$body" | jq -r '"Challenge solve rate (24h): \(.accuracy.solveRatePct // "n/a")%  challenged \(.accuracy.challenged)  solved \(.accuracy.solved)  blocked \(.accuracy.blocked)"' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$age" -gt 75 ]; then echo "::error::Scheduled job has not run for ${age} minutes"; exit 1; fi
+          if [ "$errs" -ge 5 ]; then echo "::error::${errs} requests failed open in the last 30 minutes"; exit 1; fi
