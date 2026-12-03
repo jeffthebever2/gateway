@@ -3054,6 +3054,10 @@ const gateway = {
       }
     }
     if (action !== "block" && autoBlock && !(override && override.action === "allow")) { action = "block"; sc.reasons.push("auto-learned block (" + (autoBlock.hits || 1) + "x, " + String(autoBlock.reason || "").slice(0, 80) + ")"); }
+    if (action !== "block" && (passed || human) && !(override && override.action === "allow")) {
+      const knownRep=await env.INTEL.get("rep:"+ip,"json").catch(()=>null);
+      if (Number(knownRep?.score)>=50) { action="block"; sc.reasons.push("confirmed reputation remains in force after clearance"); }
+    }
     if (action !== "block" && evidenceForRequest.suspicious && !(override && override.action === "allow")) {
       const cloudClient = !!cf.asOrganization && HOSTING_RE.test(cf.asOrganization);
       if (cloudClient || sc.score >= 25 || passed || human) { action = "block"; sc.reasons.push(cloudClient ? "cloud-hosted client probing sensitive paths" : "probe path from a flagged client"); }
@@ -3101,7 +3105,7 @@ const gateway = {
         else if (rep.score >= 25 && action === "allow" && isNav && request.method === "GET") { action = "challenge"; sc.reasons.push("live reputation: " + why); }
       }
     }
-    if (!isAsset && (action === "allow" || action === "challenge") && !(override && override.action === "allow") && !passed && !human && crawler !== "verified") {
+    if (!isAsset && (action === "allow" || action === "challenge" || action === "pass") && !(override && override.action === "allow") && crawler !== "verified") {
       const am = await attackModeState(env);
       if (am) {
         const lvl = Number(am.level) || 0, why = "attack mode L" + lvl + ": " + am.reason;
