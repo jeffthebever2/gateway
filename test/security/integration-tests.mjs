@@ -164,6 +164,13 @@ try {
     const res = await invoke(mod, f, request('https://audit.example/', { headers: { cookie: 'gw_pass=' + cookie } }));
     assert.equal(res.status, 200); assert.equal(f.origin.length, 1); return { status: res.status };
   });
+  await test('clearance does not bypass an active cloud-client attack mode', async () => {
+    const mod=await loadModule(),f=fixture({values:{'attack:mode':{until:Date.now()+3600000,level:2,reason:'offline fixture'}}});
+    const cookie=await mod.makePass(f.env,'198.51.100.10');
+    const res=await invoke(mod,f,request('https://audit.example/',{headers:{cookie:'gw_pass='+cookie},cf:{asOrganization:'Example Hosting LLC',botManagement:{score:25}}}));
+    assert.equal(res.status,403);assert.equal(f.origin.length,0);
+    return {status:res.status,originCalls:f.origin.length};
+  });
   for (const cleared of [false, true]) await test('recognized harmless suspicious marker stays blocked ' + (cleared ? 'after clearance' : 'without clearance'), async () => {
     const mod = await loadModule(), f = fixture(); const cookie = cleared ? await mod.makePass(f.env, '198.51.100.10') : null;
     const res = await invoke(mod, f, request('https://audit.example/search?q=' + encodeURIComponent('<script>'), { headers: cookie ? { cookie: 'gw_pass=' + cookie } : {} }));
