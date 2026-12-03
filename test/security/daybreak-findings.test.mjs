@@ -1,0 +1,90 @@
+import {test, after} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile, mkdtemp, writeFile, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const dir=await mkdtemp(join(tmpdir(),'gateway-daybreak-'));
+after(()=>rm(dir,{recursive:true,force:true}));
+const original=await readFile(new URL('../../src/worker.js',import.meta.url),'utf8');
+const source=original.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx) { this.ctx=ctx; } }')
+  .replace('const actor = await verifyAccessJWT(request);','const actor = {email:"operator@example.invalid",sub:"user-test"};')+
+  '\nexport { validateFeedCandidate, boundedFeedText, getAutoBlock, learnAuto, reportConfirmedScanner, dashboard, DASH_ENRICH_FIXES, patchDashboardHtml };\n';
+const output=join(dir,'worker.mjs');
+await writeFile(output,source);
+const worker=await import(pathToFileURL(output).href);
+const store=(initial={})=>{const data=new Map(Object.entries(initial)), writes=[];return {data,writes,async get(key){return data.get(key)??null;},async put(key,value){writes.push([key,value]);data.set(key,value);}};};
+
+test('large or abruptly expanding feed cannot be promoted',()=>{
+  const range=n=>({v4:Uint32Array.from([0x08080800,0x08080800+n-1]),v6:[]});
+  assert.equal(worker.validateFeedCandidate(range(120),{ips:100}),120);
+  assert.throws(()=>worker.validateFeedCandidate(range(65537),{}),/broad/);
+  assert.throws(()=>worker.validateFeedCandidate({v4:Uint32Array.from([0x08080000,0x08089c3f,0x09090000,0x09099c3f]),v6:[]},{ips:100}),/growth/);
+  assert.throws(()=>worker.validateFeedCandidate({v4:Uint32Array.from([0x09090000,0x0909c34f,0x0a0a0000,0x0a0ac34f]),v6:[]},{ips:100000},Uint32Array.from([0x08080000,0x0808c34f,0x0b0b0000,0x0b0bc34f])),/replacement/);
+  assert.throws(()=>worker.validateFeedCandidate({v4:new Uint32Array(0),v6:[{words:[0,0,0,1],bits:16}]},{}),/address-space/);
+});
+test('oversized streamed feed stops reading',async()=>{
+  let cancelled=false;
+  const stream=new ReadableStream({pull(controller){controller.enqueue(new Uint8Array(4*1024*1024+1));},cancel(){cancelled=true;}});
+  await assert.rejects(worker.boundedFeedText(new Response(stream)),/byte limit/);
+  assert.equal(cancelled,true);
+  assert.equal(await worker.boundedFeedText(new Response('8.8.8.8\n')),'8.8.8.8\n');
+});
+test('legacy one-IP /24 cannot block a neighbor',async()=>{
+  const kv=store({'autonet:8.8.8':{n:1,until:Date.now()+1000000}}),env={INTEL:kv};
+  assert.equal(await worker.getAutoBlock(env,'8.8.8.9'),null);
+  kv.data.set('autonet:8.8.8',{n:3,until:Date.now()+1000000});
+  assert.equal(await worker.getAutoBlock(env,'8.8.8.10'),null);
+  await worker.learnAuto(env,'8.8.8.8','Example Hosting','probe path');
+  assert(kv.writes.some(([key])=>key==='auto:8.8.8.8'));
+  assert(!kv.writes.some(([key])=>key.startsWith('autonet:')));
+});
+test('only repeated unlisted web probes reach the abuse report API',async()=>{
+  const calls=[],previous=globalThis.fetch,kv=store({'rep:8.8.8.8':{none:1}});
+  globalThis.fetch=async(url,opts)=>{calls.push({url,opts});return Response.json({data:{ipAddress:'8.8.8.8'}});};
+  const env={ABUSEIPDB_REPORT_ENABLED:'true',ABUSEIPDB_KEY:'offline-key',INTEL:kv,RATE:{idFromName:x=>x,get:()=>({reserveExternal:async()=>true})}};
+  const req=verified=>{const r=new Request('https://audit.example/.env');Object.defineProperty(r,'cf',{value:{botManagement:{verifiedBot:verified}}});return r;};
+  const evidence={suspicious:true},behavior={distinctProbes:3},score={confidence:90,threatScore:75};
+  const index={available:true,v4:new Uint32Array(0),v6:{}};
+  try {
+    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].url,'https://api.abuseipdb.com/api/v2/report');
+    assert.equal(calls[0].opts.body.get('categories'),'21');
+    assert(!calls[0].opts.body.toString().includes('.env'));
+    assert.equal(JSON.parse(kv.data.get('abuse-report:8.8.8.8')).state,'reported');
+    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,{distinctProbes:1},score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(true),'verified');
+    await worker.reportConfirmedScanner(env,'8.8.8.8',{available:false},evidence,behavior,score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',{available:true,v4:Uint32Array.from([0x08080808,0x08080808,1]),v6:{}},evidence,behavior,score,req(false),null);
+    kv.data.set('rep:8.8.8.8',{score:30,reports:1});
+    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    assert.equal(calls.length,1);
+  } finally {globalThis.fetch=previous;}
+});
+test('report quota deduplicates and caps addresses',async()=>{
+  const data=new Map(),ctx={storage:{transaction:async fn=>fn({get:async key=>data.get(key),put:async(key,v)=>data.set(key,v)})}};
+  const limiter=new worker.RateLimiter(ctx,{});
+  assert.equal(await limiter.reserveExternal('report','8.8.8.8',2),true);
+  assert.equal(await limiter.reserveExternal('report','8.8.8.8',2),false);
+  assert.equal(await limiter.reserveExternal('report','8.8.4.4',2),true);
+  assert.equal(await limiter.reserveExternal('report','1.1.1.1',2),false);
+  for(let i=1;i<=10;i++) assert.equal(await limiter.reserveExternal('check','9.9.9.'+i,900),true);
+  assert.equal(await limiter.reserveExternal('check','9.9.9.11',900),false);
+  for(let i=0;i<6;i++)assert.equal(await limiter.reserveDashboard('viewer','/api/stats'),true);
+  assert.equal(await limiter.reserveDashboard('viewer','/api/stats'),false);
+  assert.equal(await limiter.reserveDashboard('operator','/api/stats'),true);
+});
+test('costly dashboard route fails closed without quota storage',async()=>{
+  const req=new Request('https://dashboard.example/api/stats',{headers:{'cf-connecting-ip':'8.8.8.8'}});
+  Object.defineProperty(req,'cf',{value:{colo:'IAD',asn:64500,httpProtocol:'HTTP/2'}});
+  assert.equal((await worker.dashboard(req,{OPERATOR_EMAIL:'operator@example.invalid',INTEL:store()},{waitUntil(){}})).status,503);
+});
+test('IP overlay includes source provenance and report state',async()=>{
+  const html=await Promise.all([0,1,2].map(i=>readFile(new URL('./fixtures/daship-'+i+'.html',import.meta.url),'utf8')));
+  const patched=worker.patchDashboardHtml(html.join(''),worker.DASH_ENRICH_FIXES);
+  assert(patched.includes('n=t.breakdown||t.cloudflare||{}'));
+  assert(patched.includes('Registered network:'));
+  assert(patched.includes('Abuse report:'));
+});

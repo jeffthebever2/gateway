@@ -1,5 +1,5 @@
 # Dead-man check. The Worker writes a heartbeat every 30 minutes; this fails (and GitHub emails you)
-# if the heartbeat is missing or old, or if requests are failing open.
+# if the heartbeat is missing or old, or if gateway checks are failing.
 name: Health
 on:
   schedule: [{ cron: "17 * * * *" }]
@@ -20,7 +20,7 @@ jobs:
           echo "$body" | jq .
           age=$(( ( $(date +%s%3N) - $(echo "$body" | jq -r .at) ) / 60000 ))
           errs=$(echo "$body" | jq -r '.errors30m // 0')
-          echo "Heartbeat ${age} min old, ${errs} fail-open errors in 30 min" >> "$GITHUB_STEP_SUMMARY"
+          echo "Heartbeat ${age} min old, ${errs} gateway errors in 30 min" >> "$GITHUB_STEP_SUMMARY"
           echo "$body" | jq -r '"Challenge solve rate (24h): \(.accuracy.solveRatePct // "n/a")%  challenged \(.accuracy.challenged)  solved \(.accuracy.solved)  blocked \(.accuracy.blocked)"' >> "$GITHUB_STEP_SUMMARY"
           if [ "$age" -gt 75 ]; then echo "::error::Scheduled job has not run for ${age} minutes"; exit 1; fi
-          if [ "$errs" -ge 5 ]; then echo "::error::${errs} requests failed open in the last 30 minutes"; exit 1; fi
+          if [ "$errs" -ge 5 ]; then echo "::error::${errs} gateway errors in the last 30 minutes"; exit 1; fi

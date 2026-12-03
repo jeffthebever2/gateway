@@ -8,21 +8,33 @@
 
 ## The sites are down or slow
 
-1. Run the **Rollback** workflow. It restores the previous version in seconds.
-2. If that does not help, remove the Worker from the path: Cloudflare dashboard → the zone → Workers Routes → delete the
-   `threat-gateway` route. Traffic then goes straight to the site with only Cloudflare's own protection.
-3. Check Workers → threat-gateway → Logs for `gateway error, failing open`.
+1. Check Workers → threat-gateway → Logs for `gateway error, request failed closed`. Public handler failures return a local
+   503; dashboard failures return 500. A local error after an origin attempt does not retry that request.
+2. If a new release caused the problem, choose a reviewed rollback version. Version 143, deployed on 2026-12-03,
+   contains the cookie-secret, dashboard-integrity and hostname-escaping fixes as well as v142's bot/probe policy.
+   Version 141 first fixed non-navigation and client identity but lacks the later hardening and stricter bot policy;
+   earlier releases also restore those original gaps. Reverting below v143 requires accepting those regressions.
+3. Check the reported dependency or configuration failure and restore it. Keep the Worker in the request path while
+   diagnosing; removing its route lets requests bypass these checks entirely.
 
 ## Text: "THREAT GATEWAY ERRORS"
 
-Requests are failing open (getting through unscored). Check the Worker logs for the error, fix it, release.
-If a recent release caused it, run **Rollback** first.
+Gateway handlers are failing. Check the Worker logs for the error, fix it, and release. These errors no longer trigger
+uninspected origin forwarding. If a recent release caused it, restore a known safe version first.
 
 ## Health workflow failed
 
 - *No heartbeat / heartbeat old*: the scheduled job is not running. Check Workers → threat-gateway → Triggers and the
   logs. Feeds go stale after about 2 hours without it, which switches on attack mode's stricter thresholds.
-- *Fail-open errors*: same as the text above.
+- *Gateway errors*: same as the text above.
+
+## Applying the outcome migration
+
+`0003_gateway_outcomes.sql` adds the seven nullable outcome columns used by the deployed Worker. Fresh databases apply
+it normally after migrations 0001 and 0002. The production database received these exact columns during the 2026-12-03
+security fix; its migration ledger is reconciled after checking every column's type and nullability. Do not run the
+ALTER statements again against a database where they already exist, and do not mark a migration applied before
+checking its schema. Existing event rows are retained and historical origin contact remains unknown.
 
 ## Attack mode is on and you want it off
 
@@ -32,3 +44,17 @@ Dashboard → attack mode → off. It stays off for 2 hours, then can switch bac
 
 `npx wrangler secret put NAME`, paste the new value. Takes effect within seconds; no redeploy needed.
 Rotating `COOKIE_SECRET` signs everyone out of their clearance cookies, so expect a round of challenges.
+
+If verification returns a local 503, confirm that `COOKIE_SECRET` and the relevant Turnstile secret are nonempty string
+bindings. Missing or invalid values cannot issue signed clearance. Restore the intended binding; do not add a default
+key or bypass the verification check. The signing format for existing valid cookies is unchanged.
+
+## The custom dashboard falls back to the built-in page
+
+Look for `dashboard fragments unavailable or failed integrity validation` in Worker logs. Compare all eight KV chunks
+with the reviewed `DASH_FRAGMENT_SHA256` manifest in the deployed Worker. A missing, modified or unreadable chunk makes
+the full custom bundle unavailable. Restoring the approved bytes recovers it on the next uncached load; a previously
+verified cached page may remain visible for up to 60 seconds.
+
+For an intended UI change, review the new fragments and deploy their matching digests in Worker source. Access checks
+also protect the built-in fallback. Do not move the trusted manifest into KV or accept a mismatch automatically.
