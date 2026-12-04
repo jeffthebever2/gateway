@@ -159,6 +159,27 @@ try {
     assert.equal(res.status, 200); assert.equal(await res.text(), 'LOCAL_ORIGIN_SENTINEL'); assert.equal(f.origin.length, 1);
     return { status: res.status };
   });
+  await test('health monitor reaches the play page without opening a bot bypass', async () => {
+    const mod = await loadModule(), f = fixture();
+    f.env.HEALTHCHECK_TOKEN = 'offline-healthcheck-token-at-least-32-chars';
+    const cf = { botManagement: { verifiedBot: true } };
+    const valid = await invoke(mod, f, request('https://play.scotthome.xyz/__gw/healthz', {
+      headers: { 'x-gateway-healthcheck': f.env.HEALTHCHECK_TOKEN, 'user-agent': '' }, cf,
+    }));
+    assert.equal(valid.status, 200);
+    assert.match(await valid.text(), /Temporary test page/);
+    assert.equal(f.d1.length, 0, 'monitor requests should not enter the attack log');
+    const wrongToken = await invoke(mod, f, request('https://play.scotthome.xyz/__gw/healthz', {
+      headers: { 'x-gateway-healthcheck': 'wrong', 'user-agent': '' }, cf,
+    }));
+    assert.equal(wrongToken.status, 403);
+    const otherRoute = await invoke(mod, f, request('https://play.scotthome.xyz/', {
+      headers: { 'x-gateway-healthcheck': f.env.HEALTHCHECK_TOKEN, 'user-agent': '' }, cf,
+    }));
+    assert.equal(otherRoute.status, 403);
+    assert.equal(f.origin.length, 0);
+    return { valid: valid.status, wrongToken: wrongToken.status, otherRoute: otherRoute.status };
+  });
   await test('ordinary cleared browsing still reaches origin', async () => {
     const mod = await loadModule(), f = fixture(); const cookie = await mod.makePass(f.env, '198.51.100.10');
     const res = await invoke(mod, f, request('https://audit.example/', { headers: { cookie: 'gw_pass=' + cookie } }));
