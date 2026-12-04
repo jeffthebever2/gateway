@@ -2056,7 +2056,7 @@ async function confirmedReportEvidence(env, ip, request, evidence) {
   try {
     // Scoring can group IPv6 addresses by /64. Reporting must use this exact IP,
     // actual blocked incidents, and distinct targets from the last five minutes.
-    const rows = (await env.DB.prepare("SELECT path,reasons FROM events WHERE ip=? AND host=? AND ts>? AND ts<=? AND action='block' AND suspicious=1 ORDER BY ts DESC LIMIT 100")
+    const rows = (await env.DB.prepare("SELECT path,reasons FROM events WHERE ip=? AND host=? AND ts>? AND ts<=? AND action='block' AND status=403 AND suspicious=1 AND COALESCE(verified_bot,0)=0 AND COALESCE(verified_bot_category,'')='' ORDER BY ts DESC LIMIT 100")
       .bind(ip,target.hostname,now-300000,now).all()).results || [];
     for (const row of rows) {
       const saved=String(row.path||""), raw=saved.replace(/^[A-Z]+ /, "");
