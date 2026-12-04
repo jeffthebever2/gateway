@@ -2049,6 +2049,24 @@ async function liveRep(env, ip) {
 }
 // Report only locally observed, repeated web probes. Never report an IP for its UA,
 // bot score, hosting provider, feed membership, or a challenge alone.
+async function confirmedReportEvidence(env, ip, request, evidence) {
+  if (!env.DB || !(evidence.probe || evidence.suspiciousText)) return null;
+  const target = new URL(request.url), now = Date.now();
+  const paths = new Set([evidence.pathKey]);
+  try {
+    // Scoring can group IPv6 addresses by /64. Reporting must use this exact IP,
+    // actual blocked incidents, and distinct targets from the last five minutes.
+    const rows = (await env.DB.prepare("SELECT path,reasons FROM events WHERE ip=? AND host=? AND ts>? AND ts<=? AND action='block' AND suspicious=1 ORDER BY ts DESC LIMIT 100")
+      .bind(ip,target.hostname,now-300000,now).all()).results || [];
+    for (const row of rows) {
+      const saved=String(row.path||""), raw=saved.replace(/^[A-Z]+ /, "");
+      if (!raw.startsWith("/")) continue;
+      const prior=requestEvidence(new URL(raw,target.origin),saved.split(" ",1)[0]||"GET");
+      if (prior.probe || prior.suspiciousText || /threat:(?:probe path|exploit-like path)/.test(String(row.reasons||""))) paths.add(prior.pathKey);
+    }
+  } catch { return null; }
+  return paths.size >= 2 ? { count:paths.size, host:target.hostname, observedAt:new Date(now).toISOString() } : null;
+}
 async function reportConfirmedScanner(env, ip, index, evidence, behavior, sc, request, crawler) {
   if (env.ABUSEIPDB_REPORT_ENABLED !== "true" || !env.ABUSEIPDB_KEY || !env.RATE ||
       !isPublicLookupIp(ip) || !index.available || !evidence.suspicious ||
@@ -2056,20 +2074,24 @@ async function reportConfirmedScanner(env, ip, index, evidence, behavior, sc, re
       crawler === "verified" || request.cf?.botManagement?.verifiedBot === true || request.cf?.verifiedBotCategory) return;
   const mask=ip.includes(":") ? lookup6(index.v6||{},ipv6Words(ip)||[]) : lookup(index.v4,ip4ToInt(ip));
   if (mask) return; // No duplicate reports for IPs already on a local threat feed.
+  const observed=await confirmedReportEvidence(env,ip,request,evidence);
+  if (!observed) return;
   let reputation=await env.INTEL.get("rep:"+ip,"json").catch(()=>null);
   if (!reputation) { await liveRep(env,ip); reputation=await env.INTEL.get("rep:"+ip,"json").catch(()=>null); }
   // A failed or budget-exhausted lookup cannot prove the address is unlisted.
   if (reputation?.none !== 1) return;
   if (!await env.RATE.get(env.RATE.idFromName("abuseipdb-budget")).reserveExternal("report",ip,100)) return;
-  const target=new URL(request.url), observedAt=new Date().toISOString();
-  const comment="At " + observedAt + ", this IP made at least " + Math.min(behavior.distinctProbes,500) +
-    " distinct web application probe requests within five minutes against " + target.hostname +
-    " over HTTPS (port 443). The observed " + request.method + " request was blocked with HTTP 403.";
+  const indicator=evidence.probe ? "web application probe path" : "exploit-like input pattern";
+  const comment="At " + observed.observedAt + ", this IP made at least " + observed.count +
+    " distinct blocked web application probe requests within five minutes against " + observed.host +
+    " over HTTPS (port 443). The observed " + request.method + " request matched a " + indicator + " and was blocked with HTTP 403.";
   // Do not publish raw paths, queries, headers or bodies; they may contain private data.
-  const body=new URLSearchParams({ip,categories:"21",comment,timestamp:observedAt});
+  const body=new URLSearchParams({ip,categories:"21",comment,timestamp:observed.observedAt});
   try {
     const response=await fetch("https://api.abuseipdb.com/api/v2/report",{method:"POST",headers:{Key:env.ABUSEIPDB_KEY,Accept:"application/json","content-type":"application/x-www-form-urlencoded"},body,signal:AbortSignal.timeout(3000)});
-    await env.INTEL.put("abuse-report:"+ip,JSON.stringify({state:response.ok?"reported":"failed",status:response.status,at:Date.now(),category:21}),{expirationTtl:172800});
+    const result=response.ok ? await response.json().catch(()=>null) : null;
+    const confirmedIp=canonicalClientIp(result?.data?.ipAddress);
+    await env.INTEL.put("abuse-report:"+ip,JSON.stringify({state:response.ok && confirmedIp===ip?"reported":"failed",status:response.status,at:Date.now(),category:21}),{expirationTtl:172800});
   } catch { await env.INTEL.put("abuse-report:"+ip,JSON.stringify({state:"failed",at:Date.now(),category:21}),{expirationTtl:172800}).catch(()=>{}); }
 }
 /* ---------- Crawler verification, tripwires, honeypot ---------- */
