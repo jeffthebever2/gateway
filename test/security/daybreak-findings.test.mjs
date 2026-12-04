@@ -43,8 +43,8 @@ test('legacy one-IP /24 cannot block a neighbor',async()=>{
 test('only repeated unlisted web probes reach the abuse report API',async()=>{
   const calls=[],previous=globalThis.fetch,kv=store({'rep:8.8.8.8':{none:1}});
   globalThis.fetch=async(url,opts)=>{calls.push({url,opts});return Response.json({data:{ipAddress:'8.8.8.8'}});};
-  const prior=[{ip:'8.8.8.8',host:'audit.example',path:'GET /.git/config',ts:Date.now()-30000,action:'block',suspicious:1,reasons:'threat:probe path +45'}];
-  const db={prepare(sql){assert.match(sql,/ip=\? AND host=\?/);return {bind(ip,host,since,until){return {async all(){return {results:prior.filter(r=>r.ip===ip&&r.host===host&&r.ts>since&&r.ts<=until&&r.action==='block'&&r.suspicious).map(({path,reasons})=>({path,reasons}))};}};}};}};
+  const prior=[{ip:'8.8.8.8',host:'audit.example',path:'GET /.git/config',ts:Date.now()-30000,action:'block',status:403,suspicious:1,verified_bot:0,verified_bot_category:'',reasons:'threat:probe path +45'}];
+  const db={prepare(sql){assert.match(sql,/ip=\? AND host=\?/);assert.match(sql,/status=403.*verified_bot/);return {bind(ip,host,since,until){return {async all(){return {results:prior.filter(r=>r.ip===ip&&r.host===host&&r.ts>since&&r.ts<=until&&r.action==='block'&&r.status===403&&r.suspicious&&!r.verified_bot&&!r.verified_bot_category).map(({path,reasons})=>({path,reasons}))};}};}};}};
   const env={ABUSEIPDB_REPORT_ENABLED:'true',ABUSEIPDB_KEY:'offline-key',INTEL:kv,DB:db,RATE:{idFromName:x=>x,get:()=>({reserveExternal:async()=>true})}};
   const req=verified=>{const r=new Request('https://audit.example/.env');Object.defineProperty(r,'cf',{value:{botManagement:{verifiedBot:verified}}});return r;};
   const evidence=worker.requestEvidence(new URL('https://audit.example/.env'),'GET'),behavior={distinctProbes:3},score={confidence:90,threatScore:75};
@@ -52,6 +52,10 @@ test('only repeated unlisted web probes reach the abuse report API',async()=>{
   try {
     await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
     assert.equal(calls.length,1);
+    prior[0].verified_bot=1;
+    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    assert.equal(calls.length,1,'A verified-bot stored event cannot supply probe evidence');
+    prior[0].verified_bot=0;
     assert.equal(calls[0].url,'https://api.abuseipdb.com/api/v2/report');
     assert.equal(calls[0].opts.body.get('categories'),'21');
     assert.match(calls[0].opts.body.get('timestamp'),/^\d{4}-\d\d-\d\dT/);
