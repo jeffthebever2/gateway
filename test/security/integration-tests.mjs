@@ -50,7 +50,7 @@ function expose(source, names) {
 async function loadModule({ renderAuth = false } = {}) {
   let source = src.replace(/import\s*\{\s*DurableObject\s*\}\s*from\s*["']cloudflare:workers["'];?/, 'class DurableObject {}');
   if (renderAuth) source = source.replace('const actor = await verifyAccessJWT(request);', 'const actor = {email:"operator@example.invalid"};');
-  source = expose(source, ['makePass', 'checkPass', 'logEvent', 'dashboard', 'DASH', 'isNoiseTelemetry', 'inspectRequest']);
+  source = expose(source, ['makePass', 'checkPass', 'logEvent', 'dashboard', 'DASH', 'isNoiseTelemetry', 'inspectRequest', 'stats', 'isCloudflareMonitorEdge', 'MONITOR_D1', 'MONITOR_AE']);
   const generated = path.join(tempDir, 'worker-test-module.mjs');
   await fs.writeFile(generated, source);
   return import(pathToFileURL(generated).href + '?fixture=' + ++moduleCounter);
@@ -179,6 +179,25 @@ try {
     assert.equal(otherRoute.status, 403);
     assert.equal(f.origin.length, 0);
     return { valid: valid.status, wrongToken: wrongToken.status, otherRoute: otherRoute.status };
+  });
+  await test('monitor history is excluded from all D1 dashboard aggregates without hiding other bots', async () => {
+    const mod = await loadModule(), f = fixture(), queries = [];
+    const prepare = f.env.DB.prepare.bind(f.env.DB);
+    f.env.DB.prepare = sql => { queries.push(sql); return prepare(sql); };
+    f.env.DB.batch = async statements => statements.map(() => ({ results: [] }));
+    await mod.stats(f.env, '24h');
+    const eventQueries = queries.filter(sql => /FROM events WHERE/.test(sql));
+    assert.equal(eventQueries.length, 11);
+    assert.ok(eventQueries.every(sql => sql.includes(mod.MONITOR_D1)));
+    assert.ok(mod.MONITOR_D1.includes("COALESCE(reasons,'')")); // Preserve rows with NULL metadata.
+    assert.match(mod.MONITOR_AE, /double7=403/);
+    const oldMonitor = { clientRequestHTTPHost:'play.scotthome.xyz', clientRequestPath:'/', clientAsn:13335, edgeResponseStatus:403 };
+    assert.equal(mod.isCloudflareMonitorEdge(oldMonitor), true);
+    assert.equal(mod.isCloudflareMonitorEdge({ ...oldMonitor, clientAsn:396982 }), false);
+    assert.equal(mod.isCloudflareMonitorEdge({ ...oldMonitor, clientRequestPath:'/robots.txt' }), false);
+    assert.equal(mod.isCloudflareMonitorEdge({ ...oldMonitor, clientRequestHTTPHost:'audit.example' }), false);
+    assert.equal(mod.isCloudflareMonitorEdge({ clientRequestHTTPHost:'play.scotthome.xyz', clientRequestPath:'/__gw/healthz', clientAsn:13335, userAgent:'Cloudflare-Healthchecks/1.0' }), true);
+    return { filteredAggregates:eventQueries.length, otherBotsRetained:true };
   });
   await test('ordinary cleared browsing still reaches origin', async () => {
     const mod = await loadModule(), f = fixture(); const cookie = await mod.makePass(f.env, '198.51.100.10');
