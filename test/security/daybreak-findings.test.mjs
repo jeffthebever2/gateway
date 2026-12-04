@@ -43,9 +43,11 @@ test('legacy one-IP /24 cannot block a neighbor',async()=>{
 test('only repeated unlisted web probes reach the abuse report API',async()=>{
   const calls=[],previous=globalThis.fetch,kv=store({'rep:8.8.8.8':{none:1}});
   globalThis.fetch=async(url,opts)=>{calls.push({url,opts});return Response.json({data:{ipAddress:'8.8.8.8'}});};
-  const env={ABUSEIPDB_REPORT_ENABLED:'true',ABUSEIPDB_KEY:'offline-key',INTEL:kv,RATE:{idFromName:x=>x,get:()=>({reserveExternal:async()=>true})}};
+  const prior=[{ip:'8.8.8.8',host:'audit.example',path:'GET /.git/config',ts:Date.now()-30000,action:'block',suspicious:1,reasons:'threat:probe path +45'}];
+  const db={prepare(sql){assert.match(sql,/ip=\? AND host=\?/);return {bind(ip,host,since,until){return {async all(){return {results:prior.filter(r=>r.ip===ip&&r.host===host&&r.ts>since&&r.ts<=until&&r.action==='block'&&r.suspicious).map(({path,reasons})=>({path,reasons}))};}};}};}};
+  const env={ABUSEIPDB_REPORT_ENABLED:'true',ABUSEIPDB_KEY:'offline-key',INTEL:kv,DB:db,RATE:{idFromName:x=>x,get:()=>({reserveExternal:async()=>true})}};
   const req=verified=>{const r=new Request('https://audit.example/.env');Object.defineProperty(r,'cf',{value:{botManagement:{verifiedBot:verified}}});return r;};
-  const evidence={suspicious:true},behavior={distinctProbes:3},score={confidence:90,threatScore:75};
+  const evidence=worker.requestEvidence(new URL('https://audit.example/.env'),'GET'),behavior={distinctProbes:3},score={confidence:90,threatScore:75};
   const index={available:true,v4:new Uint32Array(0),v6:{}};
   try {
     await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
@@ -53,7 +55,7 @@ test('only repeated unlisted web probes reach the abuse report API',async()=>{
     assert.equal(calls[0].url,'https://api.abuseipdb.com/api/v2/report');
     assert.equal(calls[0].opts.body.get('categories'),'21');
     assert.match(calls[0].opts.body.get('timestamp'),/^\d{4}-\d\d-\d\dT/);
-    assert.match(calls[0].opts.body.get('comment'),/audit\.example.*HTTPS \(port 443\).*GET request was blocked with HTTP 403/);
+    assert.match(calls[0].opts.body.get('comment'),/2 distinct blocked.*audit\.example.*HTTPS \(port 443\).*GET request matched a web application probe path and was blocked with HTTP 403/);
     assert(!calls[0].opts.body.toString().includes('.env'));
     assert.equal(JSON.parse(kv.data.get('abuse-report:8.8.8.8')).state,'reported');
     await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,{distinctProbes:1},score,req(false),null);
@@ -61,6 +63,13 @@ test('only repeated unlisted web probes reach the abuse report API',async()=>{
     await worker.reportConfirmedScanner(env,'8.8.8.8',{available:false},evidence,behavior,score,req(false),null);
     await worker.reportConfirmedScanner(env,'8.8.8.8',{available:true,v4:Uint32Array.from([0x08080808,0x08080808,1]),v6:{}},evidence,behavior,score,req(false),null);
     kv.data.set('rep:8.8.8.8',{score:30,reports:1});
+    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    assert.equal(calls.length,1);
+    kv.data.set('rep:8.8.8.8',{none:1});
+    globalThis.fetch=async()=>Response.json({data:{ipAddress:'8.8.4.4'}});
+    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    assert.equal(JSON.parse(kv.data.get('abuse-report:8.8.8.8')).state,'failed','A mismatched API response is not proof of a filed report');
+    prior[0].ip='8.8.8.9'; // A neighboring IP must never supply the second probe.
     await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
     assert.equal(calls.length,1);
   } finally {globalThis.fetch=previous;}
@@ -77,6 +86,23 @@ test('report quota deduplicates and caps addresses',async()=>{
   for(let i=0;i<6;i++)assert.equal(await limiter.reserveDashboard('viewer','/api/stats'),true);
   assert.equal(await limiter.reserveDashboard('viewer','/api/stats'),false);
   assert.equal(await limiter.reserveDashboard('operator','/api/stats'),true);
+});
+test('IPv6 neighbors cannot supply each other’s report evidence',async()=>{
+  const ip='2606:4700:4700::1111',neighbor='2606:4700:4700::2222',kv=store({['rep:'+ip]:{none:1}});
+  let observedIp=neighbor,submissions=0;
+  const env={ABUSEIPDB_REPORT_ENABLED:'true',ABUSEIPDB_KEY:'offline-key',INTEL:kv,
+    RATE:{idFromName:x=>x,get:()=>({reserveExternal:async()=>true})},
+    DB:{prepare(){return {bind(exact){return {async all(){return {results:exact===observedIp?[{path:'GET /.git/config',reasons:'threat:probe path +45'}]:[]};}};}};}}};
+  const request=new Request('https://audit.example/.env'),evidence=worker.requestEvidence(new URL(request.url),'GET');
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async()=>{submissions++;return Response.json({data:{ipAddress:ip}});};
+  try {
+    await worker.reportConfirmedScanner(env,ip,{available:true,v4:new Uint32Array(0),v6:{}},evidence,{distinctProbes:3},{confidence:90,threatScore:75},request,null);
+    assert.equal(submissions,0);
+    observedIp=ip;
+    await worker.reportConfirmedScanner(env,ip,{available:true,v4:new Uint32Array(0),v6:{}},evidence,{distinctProbes:3},{confidence:90,threatScore:75},request,null);
+    assert.equal(submissions,1);
+  } finally {globalThis.fetch=originalFetch;}
 });
 test('costly dashboard route fails closed without quota storage',async()=>{
   const req=new Request('https://dashboard.example/api/stats',{headers:{'cf-connecting-ip':'8.8.8.8'}});
