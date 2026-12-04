@@ -238,27 +238,50 @@ try {
     assert.equal(res.status,403);assert.equal(f.origin.length,0);assert.equal(outcome(f).action,'block');
     assert.match(outcome(f).reason,/automated client prohibited by site policy/);return {status:res.status,...outcome(f)};
   });
+  for(const kind of ['auto','reputation']) await test('detector pause retains active '+kind+' deny',async()=>{
+    const mod=await loadModule(),f=fixture({values:{cfg:{detectorOff:{'audit.example':Date.now()+60000}},
+      ...(kind==='auto'?{'auto:198.51.100.10':{until:Date.now()+60000,hits:1}}:{'rep:198.51.100.10':{score:75,reports:3}})}});
+    const cookie='gw_pass='+await mod.makePass(f.env,'198.51.100.10');
+    const res=await invoke(mod,f,nonnavRequest('https://audit.example/static/app.js',{headers:{cookie},cf:{botManagement:{score:99}}}));
+    assert.equal(res.status,403);assert.equal(f.origin.length,0);return {status:res.status};
+  });
   for(const method of ['GET','HEAD']) await test('narrow ACME '+method+' validation exception remains available to automation',async()=>{
     const mod=await loadModule(),f=fixture();
     const res=await invoke(mod,f,nonnavRequest('https://audit.example/.well-known/acme-challenge/offline_token-123',{method,headers:{'user-agent':'curl/8.0'}}));
     assert.equal(res.status,200);assert.equal(f.origin.length,1);assert.equal(outcome(f).action,'allow');
     assert.match(outcome(f).reason,/ACME validation route/);return {status:res.status,...outcome(f)};
   });
-  await test('anonymous clean asset cache cannot bypass current elevated-request scoring',async()=>{
+  await test('an ordinary request cannot exempt a later elevated asset request',async()=>{
     const mod=await loadModule(),f=fixture();
     const first=await invoke(mod,f,request());assert.equal(first.status,200);
     const next=await invoke(mod,f,nonnavRequest('https://audit.example/static/app.js'));
     assert.equal(next.status,403);assert.equal(f.origin.length,1);
     return {status:next.status,originCalls:f.origin.length,...outcome(f)};
   });
-  await test('valid clearance retains clean asset caching',async()=>{
+  await test('valid clearance permits repeat clean asset requests',async()=>{
     const mod=await loadModule(),f=fixture();const cookie='gw_pass='+await mod.makePass(f.env,'198.51.100.10');
-    await invoke(mod,f,request('https://audit.example/',{headers:{cookie}}));
+    await invoke(mod,f,request('https://audit.example/static/app.js',{headers:{cookie},cf:{botManagement:{score:99}}}));
     const res=await invoke(mod,f,nonnavRequest('https://audit.example/static/app.js',{headers:{cookie},cf:{botManagement:{score:99}}}));
-    assert.equal(res.status,200);assert.equal(f.origin.length,2);assert.match(requestEvents(f).at(-1).blobs[16],/cached verdict/);
+    assert.equal(res.status,200);assert.equal(f.origin.length,2);assert.doesNotMatch(requestEvents(f).at(-1).blobs[16],/cached verdict/);
     return {status:res.status,originCalls:f.origin.length};
   });
-  await test('verified bot cannot reuse a human cleared asset cache entry',async()=>{
+  await test('a later asset request cannot bypass newly confirmed reputation',async()=>{
+    const mod=await loadModule(),f=fixture();const cookie='gw_pass='+await mod.makePass(f.env,'198.51.100.10');
+    const url='https://audit.example/static/app.js';
+    assert.equal((await invoke(mod,f,nonnavRequest(url,{headers:{cookie},cf:{botManagement:{score:99}}}))).status,200);
+    f.storage.set('rep:198.51.100.10',{score:75,reports:5});
+    const res=await invoke(mod,f,nonnavRequest(url,{headers:{cookie},cf:{botManagement:{score:99}}}));
+    assert.equal(res.status,403);assert.equal(f.origin.length,1);assert.match(outcome(f).reason,/confirmed reputation/);
+    return {status:res.status,originCalls:f.origin.length};
+  });
+  for(const key of ['override:','auto:','rep:']) await test('deny-state read error at '+key+' fails before origin',async()=>{
+    const mod=await loadModule(),f=fixture();const originalGet=f.env.INTEL.get;
+    f.env.INTEL.get=(name,...args)=>name===key+'198.51.100.10'?Promise.reject(Error('KV unavailable')):originalGet(name,...args);
+    const cookie='gw_pass='+await mod.makePass(f.env,'198.51.100.10');
+    const res=await invoke(mod,f,nonnavRequest('https://audit.example/static/app.js',{headers:{cookie},cf:{botManagement:{score:99}}}));
+    assert.equal(res.status,503);assert.equal(f.origin.length,0);return {status:res.status};
+  });
+  await test('verified bot cannot reuse a human cleared asset decision',async()=>{
     const mod=await loadModule(),f=fixture();const cookie='gw_pass='+await mod.makePass(f.env,'198.51.100.10');
     const warm=await invoke(mod,f,request('https://audit.example/',{headers:{cookie}}));assert.equal(warm.status,200);
     const res=await invoke(mod,f,nonnavRequest('https://audit.example/static/app.js',{headers:{cookie},cf:{botManagement:{score:99,verifiedBot:true}}}));
@@ -266,7 +289,7 @@ try {
     assert.equal(outcome(f).action,'block');assert.equal(outcome(f).origin,0);assert.match(outcome(f).reason,/verified bot prohibited/);
     return {status:res.status,originCalls:f.origin.length,...outcome(f)};
   });
-  await test('cached asset permit cannot bypass an existing automatic block',async()=>{
+  await test('asset request cannot bypass an existing automatic block',async()=>{
     let now=originalNow();Date.now=()=>now;
     const mod=await loadModule(),f=fixture();const cookie='gw_pass='+await mod.makePass(f.env,'198.51.100.10');
     await invoke(mod,f,request('https://audit.example/',{headers:{cookie}}));
@@ -276,14 +299,14 @@ try {
     assert.equal(res.status,403);assert.equal(f.origin.length,1);
     return {status:res.status,originCalls:f.origin.length,...outcome(f)};
   });
-  await test('expired clearance cannot keep an elevated asset request on the cached shortcut',async()=>{
+  await test('expired clearance cannot permit an elevated asset request',async()=>{
     let now=originalNow();Date.now=()=>now;
     const mod=await loadModule(),f=fixture();const cookie=await shortPassCookie(mod,f,now+1000);
     await invoke(mod,f,request('https://audit.example/',{headers:{cookie}}));now+=2000;
     const res=await invoke(mod,f,nonnavRequest('https://audit.example/static/app.js',{headers:{cookie}}));
     assert.equal(res.status,403);assert.equal(f.origin.length,1);return {status:res.status,...outcome(f)};
   });
-  await test('cached cleared asset requests still undergo complete unsafe-content inspection',async()=>{
+  await test('cleared asset requests still undergo complete unsafe-content inspection',async()=>{
     const mod=await loadModule(),f=fixture();const cookie='gw_pass='+await mod.makePass(f.env,'198.51.100.10');
     await invoke(mod,f,request('https://audit.example/',{headers:{cookie}}));
     const res=await invoke(mod,f,nonnavRequest('https://audit.example/static/app.js?q='+encodeURIComponent('<script>'),{headers:{cookie},cf:{botManagement:{score:99}}}));
