@@ -301,6 +301,7 @@ try {
     ]) {
       const mod=await loadModule({renderAuth:true});
       const f=fixture({values:{['ipintel:v3:'+canonical]:{lookedAt:Date.now()}}});
+      f.env.RATE={idFromName:x=>x,get:()=>({reserveDashboard:async()=>true,hit:async()=>1})};
       const response=await invoke(mod,f,request('https://dashboard.example/api/ip?ip='+encodeURIComponent(ip)));
       assert.equal(response.status,200);assert.equal((await response.json()).ip,canonical);
       assert.ok(f.kvReads.includes('ipintel:v3:'+canonical));

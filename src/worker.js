@@ -76,9 +76,6 @@ function applyConfig(env) {
 }
 const AE_DATASET = "threat_gateway_requests";
 const HUMAN_TTL = 24 * 3600;
-const VERDICT_TTL_MS = 60 * 1000;
-const VERDICT_MAX = 5000;
-const VERDICT_MAX_HITS = 120;
 const WAF_LIST_MAX = 6000;
 const WAF_FEEDS = ["spamhaus_drop", "feodo", "threatfox"];
 
@@ -355,6 +352,20 @@ async function boundedFeedText(response) {
   if (!bytes) throw Error("feed exceeds byte limit");
   return new TextDecoder().decode(bytes);
 }
+function uncoveredIPv4(current, other) {
+  let count=0,j=0;
+  for (let i=0;i<current.length;i+=2) {
+    let cursor=current[i], end=current[i+1];
+    while(j<other.length && other[j+1]<cursor) j+=2;
+    for(let k=j;k<other.length && other[k]<=end;k+=2) {
+      if(other[k]>cursor) count+=other[k]-cursor;
+      cursor=Math.max(cursor,other[k+1]+1);
+      if(cursor>end) break;
+    }
+    if(cursor<=end) count+=end-cursor+1;
+  }
+  return count;
+}
 function validateFeedCandidate(parsed, previous, oldV4, oldV6) {
   const arr=parsed.v4, v6=parsed.v6;
   if (arr.length/2 > 50000 || v6.length > 50000) throw Error("feed has too many ranges");
@@ -367,23 +378,19 @@ function validateFeedCandidate(parsed, previous, oldV4, oldV6) {
   if (ips>4000000 || v6.some(r=>r.bits<32)) throw Error("feed exceeds address-space limit");
   if (Number(previous?.ips)>0 && ips>Math.max(Number(previous.ips)*2, Number(previous.ips)+65536)) throw Error("feed growth requires review");
   if (oldV4 && oldV4.length%2===0 && oldV4.length) {
-    let uncovered=0,j=0;
-    for (let i=0;i<arr.length;i+=2) {
-      let cursor=arr[i], end=arr[i+1];
-      while(j<oldV4.length && oldV4[j+1]<cursor) j+=2;
-      for(let k=j;k<oldV4.length && oldV4[k]<=end;k+=2) {
-        if(oldV4[k]>cursor) uncovered+=oldV4[k]-cursor;
-        cursor=Math.max(cursor,oldV4[k+1]+1);
-        if(cursor>end) break;
-      }
-      if(cursor<=end) uncovered+=end-cursor+1;
-    }
+    const uncovered=uncoveredIPv4(arr,oldV4);
     if(uncovered>Math.max(65536,Number(previous?.ips||0)*.2)) throw Error("feed address replacement requires review");
+    const removed=uncoveredIPv4(oldV4,arr);
+    const oldIps=oldV4.reduce((sum,n,i)=>i%2?sum+n-oldV4[i-1]+1:sum,0);
+    if(removed>65536 || (removed>1 && removed>oldIps*.2)) throw Error("feed coverage removal requires review");
   }
   if (Array.isArray(oldV6) && oldV6.length) {
     const known=new Set(oldV6.map(r=>v6Key(r.words,r.bits)));
+    const incoming=new Set(v6.map(r=>v6Key(r.words,r.bits)));
     const newPrefixes=v6.filter(r=>!known.has(v6Key(r.words,r.bits))).length;
     if(newPrefixes>Math.max(1000,oldV6.length*.2)) throw Error("IPv6 feed replacement requires review");
+    const removed=oldV6.filter(r=>!incoming.has(v6Key(r.words,r.bits))).length;
+    if(removed>1000 || (removed>1 && removed>oldV6.length*.2)) throw Error("IPv6 feed coverage removal requires review");
   }
   return ips;
 }
@@ -391,6 +398,7 @@ async function updateFeeds(env) {
   const prev = (await env.INTEL.get("status", "json")) || {};
   const status = {};
   const perFeed = new Array(FEEDS.length);
+  const lostFeeds = [];
   await Promise.all(FEEDS.map(async (f, bit) => {
     const t0 = Date.now();
     try {
@@ -403,7 +411,9 @@ async function updateFeeds(env) {
       const arr = parsed.v4;
       const v6 = parsed.v6;
       if (arr.length === 0 && v6.length === 0) throw new Error("parsed 0 ranges");
-      const [oldRaw,oldV6]=await Promise.all([env.INTEL.get("feed:"+f.id,"arrayBuffer").catch(()=>null),env.INTEL.get("feed6:"+f.id,"json").catch(()=>null)]);
+      const [oldRaw,oldV6]=await Promise.all([env.INTEL.get("feed:"+f.id,"arrayBuffer"),env.INTEL.get("feed6:"+f.id,"json")]);
+      if (Number(prev[f.id]?.ranges)>0 && (!oldRaw || !oldRaw.byteLength || oldRaw.byteLength%8)) throw Error("previous IPv4 feed unavailable for validation");
+      if (Number(prev[f.id]?.ipv6Ranges)>0 && (!Array.isArray(oldV6) || !oldV6.length)) throw Error("previous IPv6 feed unavailable for validation");
       const ips = validateFeedCandidate(parsed, prev[f.id], oldRaw && oldRaw.byteLength%8===0 ? new Uint32Array(oldRaw):null,oldV6);
       perFeed[bit] = { v4: arr, v6 };
       await env.INTEL.put("feed:" + f.id, arr.buffer);
@@ -413,10 +423,14 @@ async function updateFeeds(env) {
       const old = await env.INTEL.get("feed:" + f.id, "arrayBuffer").catch(() => null);
       const old6 = await env.INTEL.get("feed6:" + f.id, "json").catch(() => []);
       const previousAt = Number(prev[f.id]?.fetchedAt);
-      if (old && old.byteLength % 8 === 0 && previousAt && Date.now()-previousAt<INDEX_MAX_AGE_MS) perFeed[bit] = { v4: new Uint32Array(old), v6: old6 || [] };
+      const validOld4=old && old.byteLength%8===0 && (!Number(prev[f.id]?.ranges) || old.byteLength>0);
+      const validOld6=!Number(prev[f.id]?.ipv6Ranges) || Array.isArray(old6) && old6.length>0;
+      if (validOld4 && validOld6 && previousAt && Date.now()-previousAt<INDEX_MAX_AGE_MS) perFeed[bit] = { v4: new Uint32Array(old), v6: old6 || [] };
+      if (!perFeed[bit] && (Number(prev[f.id]?.ranges)>0 || Number(prev[f.id]?.ipv6Ranges)>0)) lostFeeds.push(f.id);
       status[f.id] = { ...(prev[f.id] || {}), name: f.name, cat: f.cat, weight: f.w, ok: false, stale: !!perFeed[bit], error: String(e.message || e).slice(0, 120), failedAt: Date.now() };
     }
   }));
+  if (lostFeeds.length) throw Error("Previously covered feeds unavailable: " + lostFeeds.join(", "));
   const t0 = Date.now();
   const { index, unique, segments } = buildIndex(perFeed.map((p) => p && p.v4));
   const index6 = buildIndex6(perFeed);
@@ -1848,7 +1862,7 @@ async function threatFoxLookup(env, ip) {
   }
 }
 
-async function getIPDetails(env, ip, ctx) {
+async function getIPDetails(env, ip, ctx, checkedExternal) {
   const since = Date.now() - 7 * 86400e3;
   const [summaryRows, eventRows] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) hits, SUM(CASE WHEN action IN ('block','challenge') THEN weight ELSE 0 END) mitigated, MAX(score) max_score, MAX(threat_score) threat_score, MAX(automation_score) automation_score, MAX(behavior_score) behavior_score, MAX(confidence) confidence, MAX(ts) last, MAX(city) city, MAX(region) region, MAX(country) country, MAX(asn) asn, MAX(asorg) asorg, MAX(colo) colo, MAX(latitude) latitude, MAX(longitude) longitude, MAX(timezone) timezone, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ip=? AND ts>? AND ${MONITOR_D1}`).bind(ip, since).all(),
@@ -1862,7 +1876,7 @@ async function getIPDetails(env, ip, ctx) {
   const feedHits = FEEDS.filter((f, bit) => mask & (2 ** bit)).map((f) => ({ id:f.id, name:f.name, category:f.cat, weight:f.w }));
   const feedScore = Math.min(feedHits.reduce((a, f) => a + f.weight, 0), 80);
   const feedConfidence = feedHits.length ? Math.min(100, 25 + feedHits.length * 15 + (feedHits.some((f) => f.id === "threatfox") ? 25 : 0)) : 0;
-  const cached = await env.INTEL.get("ipintel:v3:" + ip, "json").catch(() => null);
+  const cached = checkedExternal === undefined ? await env.INTEL.get("ipintel:v3:" + ip, "json").catch(() => null) : checkedExternal;
   let external = cached;
   if (!external) {
     const results = await Promise.allSettled([
@@ -1911,7 +1925,7 @@ const overrideCache = new Map();
 async function getOverride(env, ip) {
   const now = Date.now(), c = overrideCache.get(ip);
   if (c && now - c.at < 10000) return c.v && Number(c.v.expiresAt) > now ? c.v : null;
-  const o = await env.INTEL.get("override:" + ip, "json").catch(() => null);
+  const o = await env.INTEL.get("override:" + ip, "json");
   if (overrideCache.size > 5000) overrideCache.clear();
   overrideCache.set(ip, { at: now, v: o });
   return o && Number(o.expiresAt) > now ? o : null;
@@ -1996,12 +2010,9 @@ async function getAutoBlock(env, ip) {
   const key = autoKey(ip); if (!key) return null;
   const now = Date.now(), c = autoCache.get(key);
   if (c && now - c.at < 30000) return c.v;
-  let v = null;
-  try {
-    const a = await env.INTEL.get("auto:" + key, { type: "json", cacheTtl: 60 });
-    if (a && Number(a.until) > now) v = a;
-    // One tenant can control several IPs in a shared /24. Network candidates are never a global deny.
-  } catch {}
+  const a = await env.INTEL.get("auto:" + key, { type: "json", cacheTtl: 60 });
+  const v = a && Number(a.until) > now ? a : null;
+  // One tenant can control several IPs in a shared /24. Network candidates are never a global deny.
   if (autoCache.size > 2000) autoCache.clear();
   autoCache.set(key, { at: now, v });
   return v;
@@ -2222,7 +2233,7 @@ async function morningDigest(env) {
   const honey = await env.INTEL.list({ prefix: "honey:", limit: 200 }).then((l) => l.keys.filter((k) => Number(k.name.split(":")[1]) > since).length).catch(() => 0);
   const camp = await campaigns(env);
   const mode = await env.INTEL.get("attack:mode").then((v) => !!v).catch(() => false);
-  const facts = "Last 24 hours. Blocked requests: " + blocked.n + " from " + blocked.ips + " IPs (all got a 403 and never reached the sites). Challenged: " + chal.n + ". Top blocked sources: " + (top.map((x) => (x.cc || "?") + " " + String(x.org || "").slice(0, 28) + " x" + x.n + " (" + String(x.reasons || "").replace(/\s*\+\d+/g, "").slice(0, 50) + ")").join("; ") || "none") + ". Honeypot login attempts captured: " + honey + ". Known attacker tools and networks being auto-blocked: " + (camp.ua.length + camp.asn.length) + ". Attack mode active: " + (mode ? "yes" : "no") + ".";
+  const facts = "Last 24 hours. Blocked requests: " + blocked.n + " from " + blocked.ips + " IPs (all got a 403 and never reached the sites). Challenged: " + chal.n + ". Top blocked source countries: " + (top.map((x) => (/^[A-Z]{2}$/.test(x.cc || "") ? x.cc : "unknown") + " x" + Math.max(0, Number(x.n) || 0)).join("; ") || "none") + ". Honeypot login attempts captured: " + honey + ". Known attacker tools and networks being auto-blocked: " + (camp.ua.length + camp.asn.length) + ". Attack mode active: " + (mode ? "yes" : "no") + ".";
   let text = "";
   try { const ai = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", { messages: [{ role: "system", content: "You write a short morning security text message for a website owner. Plain English, at most 55 words, no markdown, no emojis. Say how many requests were blocked and anything notable. Use only the facts given and do not invent anything." }, { role: "user", content: facts }], max_tokens: 130 }); text = String((ai && ai.response) || "").trim(); } catch {}
   if (text.length < 20) text = "Blocked " + blocked.n + " requests from " + blocked.ips + " IPs and challenged " + chal.n + " in the last 24h. " + honey + " honeypot logins captured. Attack mode: " + (mode ? "on" : "off") + ".";
@@ -2279,7 +2290,8 @@ async function attackSummary(env, i) {
     const p = new Promise((resolve) => setTimeout(() => resolve(fallback), 3000));
     const run = env.AI.run("@cf/meta/llama-3.1-8b-instruct", { max_tokens: 60, messages: [
       { role: "system", content: "You write one short plain-English sentence (max 22 words) for a text-message alert saying what kind of attack this is and what the attacker wants. No greeting, no hedging, no markdown." },
-      { role: "user", content: "Host: " + i.host + "\nRequest: " + (i.path || "") + "\nCountry: " + (i.country || "?") + "\nNetwork: " + (i.asorg || "?") + "\nUser-agent: " + String(i.ua || "").slice(0, 80) + "\nSignals: " + String(i.reasons || "").slice(0, 300) + "\nListed on threat lists as: " + (why || "none") + "\nRule-based guess: " + fallback } ] })
+      // Only fixed local categories reach the model; request paths and headers are untrusted.
+      { role: "user", content: "Attack category: " + attackKind(i) + "\nThreat-list categories: " + (why || "none") + "\nWrite a short summary using only these categories." } ] })
       .then((r) => { const t = String((r && (r.response || r.result || "")) || "").replace(/\s+/g, " ").trim(); return t && t.length < 220 ? t : fallback; }).catch(() => fallback);
     return await Promise.race([run, p]);
   } catch { return fallback; }
@@ -2678,26 +2690,37 @@ async function dashboard(request, env, ctx) {
   const url = new URL(request.url);
   const readOnly = request.method === "GET" || request.method === "HEAD";
   const expectedAdmin = String(env.OPERATOR_EMAIL || "").trim().toLowerCase();
+  const isOperator = !!expectedAdmin && String(actor.email || "").trim().toLowerCase() === expectedAdmin;
   if (url.pathname.startsWith("/api/") && !readOnly) {
-    if (!expectedAdmin || String(actor.email || "").trim().toLowerCase() !== expectedAdmin) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
+    if (!isOperator) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
     const origin = request.headers.get("origin");
     if (origin !== url.origin) return Response.json({ error:"Open the dashboard before making changes." }, { status:403, headers:{"cache-control":"no-store"} });
   }
-  markOwner(env, ctx, dashboardIp);
-  let analysisIp=null;
+  if (isOperator) markOwner(env, ctx, dashboardIp);
+  let lookupIp=null, lookupExternal;
+  if (url.pathname === "/api/ip" && request.method === "GET") {
+    lookupIp = canonicalClientIp((url.searchParams.get("ip") || "").trim());
+    if (!lookupIp || !isPublicLookupIp(lookupIp)) return Response.json({ error:"Only a public IPv4 or IPv6 address can be looked up." }, { status:400 });
+    // A viewer may use existing intelligence, but cannot trigger paid provider fan-out.
+    lookupExternal = await env.INTEL.get("ipintel:v3:" + lookupIp, "json");
+    if (!lookupExternal && !isOperator) return Response.json({ error:"Fresh IP lookups require operator access." }, { status:403, headers:{"cache-control":"no-store"} });
+  }
+  let analysisIp=null, analysisExternal;
   if (url.pathname === "/api/ip-analysis" && request.method === "POST") {
     const bytes=await boundedBody(request,2048);
     if (!bytes) return Response.json({error:"Analysis request too large."},{status:413});
     let body; try {body=JSON.parse(new TextDecoder().decode(bytes));} catch {return Response.json({error:"Invalid request."},{status:400});}
     analysisIp=canonicalClientIp(typeof body?.ip==="string"?body.ip.trim():null);
     if (!analysisIp || !isPublicLookupIp(analysisIp)) return Response.json({error:"Only a public IP can be analyzed."},{status:400});
+    analysisExternal=await env.INTEL.get("ipintel:v3:"+analysisIp,"json");
   }
-  const expensive = url.pathname === "/api/stats" && request.method === "GET" || url.pathname === "/api/ip-analysis" && request.method === "POST";
+  const expensive = url.pathname === "/api/stats" && request.method === "GET" || url.pathname === "/api/ip-analysis" && request.method === "POST" || url.pathname === "/api/ip" && request.method === "GET";
   if (expensive) {
     if (!env.RATE || typeof actor.sub !== "string" || !actor.sub || actor.sub.length>128) return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}});
     try {
       const quota = env.RATE.get(env.RATE.idFromName("dashboard-cost:all"));
-      if (!await quota.reserveDashboard(actor.sub,url.pathname)) return Response.json({error:"Dashboard quota reached."},{status:429,headers:{"retry-after":"60","cache-control":"no-store"}});
+      const freshLookup=url.pathname === "/api/ip" && !lookupExternal || url.pathname === "/api/ip-analysis" && !analysisExternal;
+      if (!await quota.reserveDashboard(actor.sub,url.pathname,freshLookup)) return Response.json({error:"Dashboard quota reached."},{status:429,headers:{"retry-after":"60","cache-control":"no-store"}});
     } catch { return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
   }
   if (url.pathname.startsWith("/api/") && env.RATE && isPublicLookupIp(dashboardIp)) {
@@ -2742,11 +2765,11 @@ async function dashboard(request, env, ctx) {
     return Response.json(data, { headers: { "cache-control": "no-store" } });
   }
   if (url.pathname === "/api/ip-analysis" && request.method === "POST") {
-    const detail=await getIPDetails(env,analysisIp,ctx), last=detail.events[0];
+    const detail=await getIPDetails(env,analysisIp,ctx,analysisExternal), last=detail.events[0];
     const input={ip:analysisIp,decision:last?.delivery||last?.action||"observed",summary:detail.summary,network:String(detail.cloudflare.asorg||detail.external?.rdap?.name||"this network").slice(0,120),flags:Object.entries(detail.external?.geo?.security||{}).filter(([,v])=>v===true).map(([k])=>k).slice(0,6),reasons:String(last?.reasons||"").slice(0,300)};
     return Response.json(await generateIpAnalysis(env,input),{headers:{"cache-control":"no-store"}});
   }
-  if (url.pathname === "/api/ip") { const ip = canonicalClientIp((url.searchParams.get("ip") || "").trim()); if (!ip || !isPublicLookupIp(ip)) return Response.json({ error: "Only a public IPv4 or IPv6 address can be looked up." }, { status: 400 }); return Response.json(await getIPDetails(env, ip, ctx), { headers: { "cache-control": "no-store" } }); }
+  if (url.pathname === "/api/ip" && request.method === "GET") return Response.json(await getIPDetails(env, lookupIp, ctx, lookupExternal), { headers: { "cache-control": "no-store" } });
   if (url.pathname === "/api/config" && request.method === "POST") { const b = await request.json().catch(() => ({})); const priv = (Array.isArray(b.private) ? b.private : []).map(String).filter((h) => /^[a-z0-9.-]{3,100}$/.test(h)).slice(0, 20); const cfg = await kvJson(env, "cfg", {}); await env.INTEL.put("cfg", JSON.stringify({ ...cfg, private: priv.filter(h => !PRO_HOSTS.has(h)) })); const l = await kvJson(env, "learn", {}); l.private = priv.filter(h => !PRO_HOSTS.has(h)); await env.INTEL.put("learn", JSON.stringify(l)); learnCache = { at: 0, v: null }; return Response.json({ private: l.private }, { headers: { "cache-control": "no-store" } }); }
   if (url.pathname === "/api/learn" && request.method === "POST") return Response.json(await learnFromTraffic(env), { headers: { "cache-control": "no-store" } });
   if (url.pathname === "/api/drill" && request.method === "POST") {
@@ -2852,7 +2875,6 @@ async function cfgCached(env) {
   cfgCache = { at: now, v };
   return v;
 }
-const verdictCache = new Map();
 const PLAY_DUMMY_UNTIL = Infinity;
 function playDummyResponse(request, url) {
   const headers = {"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-robots-tag":"noindex, nofollow","x-content-type-options":"nosniff","content-security-policy":"default-src 'none'; frame-ancestors 'none'","x-gateway-test-page":"dummy"};
@@ -2986,16 +3008,26 @@ const gateway = {
       return response;
     }
     const isAsset = ASSET_RE.test(url.pathname) && !evidenceForRequest.suspicious;
-    const isNavFast = !isAsset && (request.headers.get("sec-fetch-mode") === "navigate" || (request.headers.get("accept") || "").includes("text/html"));
-    const probeLike = evidenceForRequest.suspicious;
     const now0 = Date.now();
     const cfg = await cfgCached(env);
+    const earlyAuto = await getAutoBlock(env, ip);
     const disabledUntil = Number(cfg.detectorOff?.[url.hostname]);
     if (disabledUntil > now0 && PRO_HOSTS.has(url.hostname)) {
       const verifiedOverride = overrideForRequest;
       if (verifiedOverride?.action === "block") {
         recordGatewayControlEvent(request, env, ctx, "block", 403, "manual block during detector pause");
         return new Response("Forbidden", { status:403, headers:{"cache-control":"no-store"} });
+      }
+      if (earlyAuto && verifiedOverride?.action !== "allow" && !honeyPath) {
+        recordGatewayControlEvent(request, env, ctx, "block", 403, "automatic block during detector pause");
+        return new Response("Forbidden", { status:403, headers:{"cache-control":"no-store"} });
+      }
+      if (verifiedOverride?.action !== "allow" && (await checkPass(env, request, ip) || await checkHuman(env, request, ip))) {
+        const knownRep=await env.INTEL.get("rep:"+ip,"json");
+        if (Number(knownRep?.score)>=50) {
+          recordGatewayControlEvent(request, env, ctx, "block", 403, "confirmed reputation during detector pause");
+          return new Response("Forbidden", { status:403, headers:{"cache-control":"no-store"} });
+        }
       }
       // Pausing behavioral scoring never disables direct probe or input checks.
       if (evidenceForRequest.suspiciousText || evidenceForRequest.abnormalMethod ||
@@ -3010,22 +3042,6 @@ const gateway = {
         suspicious: evidenceForRequest.suspicious ? 1 : 0, coverage_code: inspection.coverage
       });
       return response;
-    }
-    const verdictKey = url.hostname + "|" + ip;
-    const earlyAuto = await getAutoBlock(env, ip);
-    const cachedV = isAsset && !dummyActive ? verdictCache.get(verdictKey) : null;
-    // A cached clean score is not proof that a later unverified request is safe.
-    // Reuse it only for signed clearance, after checking the current automatic block.
-    if (cachedV && cachedV.until > now0 && !probeLike && !earlyAuto && !overrideForRequest &&
-        (request.method === "GET" || request.method === "HEAD") &&
-        (await checkPass(env, request, ip) || await checkHuman(env, request, ip))) {
-      if (++cachedV.hits <= VERDICT_MAX_HITS) {
-        trace.detectorDecision = "allow";
-        const response = await fetchGatewayOrigin(isNavFast && !cachedV.human && request.method === "GET" && env.TURNSTILE_INVISIBLE_SITEKEY ? freshNav(request) : request, trace);
-        if (!isNoiseTelemetry(request)) logEvent(ctx, env, { ...cachedV.event, host: url.hostname, ts: now0, path: (request.method + " " + url.pathname).slice(0, 200), action: "allow", status: response.status, detector_decision: "allow", delivery: "origin", origin_contacted: 1, suspicious: 0, coverage_code: inspection.coverage, policy_version: GATEWAY_POLICY_VERSION, ray_id: request.headers.get("cf-ray") || "", mitigationSource: "Threat Gateway · permitted (cached verdict)" });
-        return isNavFast && !cachedV.human ? maybeInjectHuman(env, request, response, true, false) : response;
-      }
-      verdictCache.delete(verdictKey);
     }
     if (earlyAuto && !honeyPath) {
       const seen = earlySeen.get(ip), nowE = Date.now();
@@ -3104,7 +3120,7 @@ const gateway = {
     }
     if (action !== "block" && autoBlock && !(override && override.action === "allow")) { action = "block"; sc.reasons.push("auto-learned block (" + (autoBlock.hits || 1) + "x, " + String(autoBlock.reason || "").slice(0, 80) + ")"); }
     if (action !== "block" && (passed || human) && !(override && override.action === "allow")) {
-      const knownRep=await env.INTEL.get("rep:"+ip,"json").catch(()=>null);
+      const knownRep=await env.INTEL.get("rep:"+ip,"json");
       if (Number(knownRep?.score)>=50) { action="block"; sc.reasons.push("confirmed reputation remains in force after clearance"); }
     }
     if (action !== "block" && evidenceForRequest.suspicious && !(override && override.action === "allow")) {
@@ -3200,10 +3216,6 @@ const gateway = {
     const response = await fetchGatewayOrigin(isNav && !human && request.method === "GET" && action === "allow" && env.TURNSTILE_INVISIBLE_SITEKEY ? freshNav(request) : request, trace);
     setOutcomes(response.status);
     record(action, response.status);
-    if (action === "allow" && !override && index.available && sc.score < 20 && !probeLike && response.ok) {
-      if (verdictCache.size >= VERDICT_MAX) verdictCache.delete(verdictCache.keys().next().value);
-      verdictCache.set(verdictKey, { until: Date.now() + VERDICT_TTL_MS, hits: 0, human, event: { ...baseEvent, reasons: (human ? "verified human browser" : "cached clean verdict"), score: sc.score } });
-    }
     const withHuman = maybeInjectHuman(env, request, response, isNav, human);
     return maybeSetDeviceCookie(env, request, withHuman, action, isNav, identity.device);
   },
@@ -3277,15 +3289,20 @@ export class RateLimiter extends DurableObject {
       return true;
     });
   }
-  async reserveDashboard(actor, route) {
-    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis"].includes(route)) return false;
-    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"?6:3;
+  async reserveDashboard(actor, route, fresh=false) {
+    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/ip"].includes(route)) return false;
+    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"?6:route==="/api/ip"?(fresh?6:20):3;
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("dashboard-cost"), state=old?.window===window?old:{window,total:0,users:{}};
       const key=actor+":"+route, mine=Number(state.users[key]||0);
       if(state.total>=30 || mine>=limit) return false;
+      const day=new Date().toISOString().slice(0,10);
+      const oldDaily=fresh && (route==="/api/ip" || route==="/api/ip-analysis") ? await txn.get("dashboard-ip-daily") : null;
+      const daily=oldDaily?.day===day?oldDaily:{day,count:0};
+      if(fresh && (route==="/api/ip" || route==="/api/ip-analysis") && daily.count>=200) return false;
       state.total++; state.users[key]=mine+1;
       await txn.put("dashboard-cost",state);
+      if(fresh && (route==="/api/ip" || route==="/api/ip-analysis")) await txn.put("dashboard-ip-daily",{day,count:daily.count+1});
       return true;
     });
   }

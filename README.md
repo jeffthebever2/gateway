@@ -72,13 +72,19 @@ configuration is invalid. Optional device cookies and invisible verification inj
 
 ## GitHub setup
 
-Add a repository secret `CLOUDFLARE_API_TOKEN` (Settings → Secrets and variables → Actions) with an API token that has:
+Create an environment secret `CLOUDFLARE_API_TOKEN` in the `production` environment with an API token that has:
 
 - Account: Workers Scripts Edit, D1 Edit, Workers KV Storage Read, Account Settings Read
 - Zone (the four zones): Workers Routes Edit
 
-Create an environment named `production` (Settings → Environments) and, if you want, require your approval on it so
-nothing deploys without a click.
+Restrict the `production` environment to the `main` branch and require a reviewer other than the person who started
+the workflow. Protect `main` with required pull request review. Remove the repository-level
+`CLOUDFLARE_API_TOKEN` secret; a repo-wide deployment token is available to other branch workflows even if Release
+checks `github.ref`. The Release and Rollback jobs use the environment secret only.
+
+Create a separate repository secret `CLOUDFLARE_HEALTH_READ_TOKEN` with Cloudflare Workers KV Storage Read permission
+only for the heartbeat KV namespace. The hourly Health workflow uses this token and cannot deploy Worker code.
+Provision this token before merging this change, or the hourly heartbeat check will fail.
 
 ## Monitoring
 
