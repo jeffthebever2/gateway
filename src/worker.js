@@ -1243,6 +1243,11 @@ function classifyLegacyTelemetry(row) {
     detector_decision: row.detector_decision || row.action, origin_contacted: null, delivery: "unknown" };
 }
 const ALLOW_SAMPLE_EVERY = 10;
+// Historical Cloudflare monitor requests to the public app were blocked by the
+// old verified-bot policy. Keep the raw evidence, but exclude this exact event
+// signature from visitor and offender statistics. Other crawlers still count.
+const MONITOR_D1 = "NOT (COALESCE(host,'')='play.scotthome.xyz' AND COALESCE(path,'')='GET /' AND COALESCE(action,'')='block' AND COALESCE(status,0)=403 AND COALESCE(asorg,'')='Cloudflare, Inc.' AND COALESCE(reasons,'')='verified bot prohibited by site policy')";
+const MONITOR_AE = "NOT (blob1='play.scotthome.xyz' AND blob2='GET /' AND blob3='block' AND double7=403 AND blob5='Cloudflare, Inc.' AND blob7='verified bot prohibited by site policy')";
 // Security evidence is never thinned in D1. Benign rows remain weighted estimates.
 function d1Weight(ev) {
   if (securityIncident(ev)) return 1;
@@ -1286,7 +1291,7 @@ async function aeSql(env, sql) {
 }
 async function aeStats(env, days, bucket) {
   const removed = ((await env.INTEL.get("drill:removed", "json").catch(() => null)) || []).filter((x) => /^[a-z0-9]{6,20}$/.test(x));
-  const W = "FROM " + AE_DATASET + " WHERE timestamp > NOW() - INTERVAL '" + days + "' DAY AND blob19 NOT IN ('shadow-policy-v1','gateway-error-v1')" + (removed.length ? " AND blob18 NOT IN (" + removed.map((x) => "'" + x + "'").join(",") + ")" : "");
+  const W = "FROM " + AE_DATASET + " WHERE timestamp > NOW() - INTERVAL '" + days + "' DAY AND blob19 NOT IN ('shadow-policy-v1','gateway-error-v1') AND " + MONITOR_AE + (removed.length ? " AND blob18 NOT IN (" + removed.map((x) => "'" + x + "'").join(",") + ")" : "");
   const BAD = "blob3 IN ('block','challenge')";
   const hours = bucket / 3600000;
   const N = "SUM(_sample_interval)";
@@ -1415,17 +1420,17 @@ async function stats(env, range) {
   const BAD = "action IN ('block','challenge')";
   const A = "CASE WHEN action IN ('allow','pass') AND (policy_version IS NULL OR policy_version='') THEN 'legacy-allow' ELSE action END";
   const [byAction, series, hist, countries, networks, hosts, totals, topIps, recent, reasonRows, ipProfiles] = (await env.DB.batch([
-    bind(`SELECT ${A} AS action, SUM(weight) n FROM events WHERE ts>? GROUP BY ${A}`, since),
-    bind(`SELECT (ts/${bucket})*${bucket} b, ${A} AS action, SUM(weight) n FROM events WHERE ts>? GROUP BY b, ${A} ORDER BY b`, since),
-    bind("SELECT MIN((score/10)*10, 90) b, SUM(weight) n FROM events WHERE ts>? GROUP BY b ORDER BY b", since),
-    bind(`SELECT country k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? GROUP BY country ORDER BY n DESC LIMIT 10`, since),
-    bind(`SELECT asorg k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? GROUP BY asorg ORDER BY bad DESC, n DESC LIMIT 10`, since),
-    bind(`SELECT host k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? GROUP BY host ORDER BY n DESC LIMIT 10`, since),
-    bind("SELECT COUNT(DISTINCT ip) ips, AVG(score) avg, MAX(ts) last FROM events WHERE ts>?", since),
-    bind(`SELECT ip, country, asorg, SUM(weight) n, MAX(score) s, MAX(ts) last FROM events WHERE ts>? AND ${BAD} GROUP BY ip ORDER BY n DESC LIMIT 12`, since),
-    bind("SELECT ts, ip, country, city, region, region_code, continent, asn, asorg, colo, latitude, longitude, timezone, verified_bot_category, tls_version, mitigation_source, host, path, score, threat_score, automation_score, behavior_score, confidence, action, reasons, detector_decision, delivery, origin_contacted, suspicious, coverage_code, policy_version, ray_id FROM events WHERE ts>? ORDER BY ts DESC LIMIT 150", since),
-    bind("SELECT reasons, weight FROM events WHERE ts>? AND reasons != '' ORDER BY ts DESC LIMIT 3000", since),
-    bind("SELECT ip, country, city, region, region_code, continent, asn, asorg, colo, latitude, longitude, timezone, verified_bot_category, tls_version, SUM(weight) n, SUM(CASE WHEN " + BAD + " THEN weight ELSE 0 END) bad, MAX(score) max_score, MAX(ts) last, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ts>? GROUP BY ip ORDER BY bad DESC, n DESC LIMIT 50", since),
+    bind(`SELECT ${A} AS action, SUM(weight) n FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY ${A}`, since),
+    bind(`SELECT (ts/${bucket})*${bucket} b, ${A} AS action, SUM(weight) n FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY b, ${A} ORDER BY b`, since),
+    bind(`SELECT MIN((score/10)*10, 90) b, SUM(weight) n FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY b ORDER BY b`, since),
+    bind(`SELECT country k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY country ORDER BY n DESC LIMIT 10`, since),
+    bind(`SELECT asorg k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY asorg ORDER BY bad DESC, n DESC LIMIT 10`, since),
+    bind(`SELECT host k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY host ORDER BY n DESC LIMIT 10`, since),
+    bind(`SELECT COUNT(DISTINCT ip) ips, AVG(score) avg, MAX(ts) last FROM events WHERE ts>? AND ${MONITOR_D1}`, since),
+    bind(`SELECT ip, country, asorg, SUM(weight) n, MAX(score) s, MAX(ts) last FROM events WHERE ts>? AND ${MONITOR_D1} AND ${BAD} GROUP BY ip ORDER BY n DESC LIMIT 12`, since),
+    bind(`SELECT ts, ip, country, city, region, region_code, continent, asn, asorg, colo, latitude, longitude, timezone, verified_bot_category, tls_version, mitigation_source, host, path, score, threat_score, automation_score, behavior_score, confidence, action, reasons, detector_decision, delivery, origin_contacted, suspicious, coverage_code, policy_version, ray_id FROM events WHERE ts>? AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 150`, since),
+    bind(`SELECT reasons, weight FROM events WHERE ts>? AND ${MONITOR_D1} AND reasons != '' ORDER BY ts DESC LIMIT 3000`, since),
+    bind(`SELECT ip, country, city, region, region_code, continent, asn, asorg, colo, latitude, longitude, timezone, verified_bot_category, tls_version, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad, MAX(score) max_score, MAX(ts) last, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY ip ORDER BY bad DESC, n DESC LIMIT 50`, since),
   ])).map(r => r.results || []);
   const sig = {};
   for (const r of reasonRows) for (const part of r.reasons.split(", ")) {
@@ -1846,8 +1851,8 @@ async function threatFoxLookup(env, ip) {
 async function getIPDetails(env, ip, ctx) {
   const since = Date.now() - 7 * 86400e3;
   const [summaryRows, eventRows] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) hits, SUM(CASE WHEN action IN ('block','challenge') THEN weight ELSE 0 END) mitigated, MAX(score) max_score, MAX(threat_score) threat_score, MAX(automation_score) automation_score, MAX(behavior_score) behavior_score, MAX(confidence) confidence, MAX(ts) last, MAX(city) city, MAX(region) region, MAX(country) country, MAX(asn) asn, MAX(asorg) asorg, MAX(colo) colo, MAX(latitude) latitude, MAX(longitude) longitude, MAX(timezone) timezone, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ip=? AND ts>?").bind(ip, since).all(),
-    env.DB.prepare("SELECT ts,host,path,ua,method,status,score,threat_score,automation_score,behavior_score,confidence,action,reasons,city,region,country,asn,asorg,colo,latitude,longitude,timezone,mitigation_source,detector_decision,delivery,origin_contacted,suspicious,coverage_code,policy_version,ray_id FROM events WHERE ip=? ORDER BY ts DESC LIMIT 100").bind(ip).all()
+    env.DB.prepare(`SELECT COUNT(*) hits, SUM(CASE WHEN action IN ('block','challenge') THEN weight ELSE 0 END) mitigated, MAX(score) max_score, MAX(threat_score) threat_score, MAX(automation_score) automation_score, MAX(behavior_score) behavior_score, MAX(confidence) confidence, MAX(ts) last, MAX(city) city, MAX(region) region, MAX(country) country, MAX(asn) asn, MAX(asorg) asorg, MAX(colo) colo, MAX(latitude) latitude, MAX(longitude) longitude, MAX(timezone) timezone, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ip=? AND ts>? AND ${MONITOR_D1}`).bind(ip, since).all(),
+    env.DB.prepare(`SELECT ts,host,path,ua,method,status,score,threat_score,automation_score,behavior_score,confidence,action,reasons,city,region,country,asn,asorg,colo,latitude,longitude,timezone,mitigation_source,detector_decision,delivery,origin_contacted,suspicious,coverage_code,policy_version,ray_id FROM events WHERE ip=? AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip).all()
   ]);
   const idx = await getIndex(env, ctx);
   let mask = 0;
@@ -2184,8 +2189,8 @@ async function morningDigest(env) {
   if ((await env.INTEL.get("digest:last")) === today) return;
   const since = Date.now() - 86400e3;
   const q = async (s) => (await env.DB.prepare(s).bind(since).all().catch(() => ({ results: [] }))).results || [];
-  const tot = await q("SELECT action, COUNT(*) n, COUNT(DISTINCT ip) ips FROM events WHERE ts > ? AND COALESCE(asorg,'') NOT LIKE '%Anthropic%' GROUP BY action");
-  const top = await q("SELECT ip, MAX(country) cc, MAX(asorg) org, COUNT(*) n, MAX(reasons) reasons FROM events WHERE ts > ? AND action='block' AND COALESCE(asorg,'') NOT LIKE '%Anthropic%' GROUP BY ip ORDER BY n DESC LIMIT 3");
+  const tot = await q(`SELECT action, COUNT(*) n, COUNT(DISTINCT ip) ips FROM events WHERE ts > ? AND COALESCE(asorg,'') NOT LIKE '%Anthropic%' AND ${MONITOR_D1} GROUP BY action`);
+  const top = await q(`SELECT ip, MAX(country) cc, MAX(asorg) org, COUNT(*) n, MAX(reasons) reasons FROM events WHERE ts > ? AND action='block' AND COALESCE(asorg,'') NOT LIKE '%Anthropic%' AND ${MONITOR_D1} GROUP BY ip ORDER BY n DESC LIMIT 3`);
   const get = (a) => tot.find((x) => x.action === a) || { n: 0, ips: 0 };
   const blocked = get("block"), chal = get("challenge");
   const honey = await env.INTEL.list({ prefix: "honey:", limit: 200 }).then((l) => l.keys.filter((k) => Number(k.name.split(":")[1]) > since).length).catch(() => 0);
@@ -2439,13 +2444,22 @@ async function processDrillCommand(env, ctx) {
 
 let CF_ZONE_IDS = ["516a0fb7d7534c446b61bba4077e3bf9","00a8558fea97e5286e20834ea00203de","c84cb192192d61117152ee95a682f900","4a152b839d882bfc1e260ebfdb875c26"];
 
+function isCloudflareMonitorEdge(d) {
+  if (d.clientRequestHTTPHost !== "play.scotthome.xyz" || Number(d.clientAsn) !== 13335) return false;
+  if (d.clientRequestPath === "/__gw/healthz") return /Cloudflare-Healthchecks\/1\.0/i.test(String(d.userAgent || ""));
+  // The old monitor had no reliable User-Agent in our stored events. Its
+  // observed root request was blocked by the verified-bot policy.
+  return d.clientRequestPath === "/" &&
+    (Number(d.edgeResponseStatus) === 403 || String(d.action || "").toLowerCase() === "block");
+}
+
 async function cloudflareEdgeSummary(env, range) {
   if (!env.CF_API_TOKEN) return { configured: false, error: "Cloudflare read-only token is not configured." };
   const hours = range === "7d" ? 168 : 24, now = Date.now(), from = new Date(now - hours * 3600000).toISOString(), to = new Date(now).toISOString();
   const cacheKey = "cf-edge-summary:v2:" + (range === "7d" ? "7d" : "24h");
   const cached = await env.INTEL.get(cacheKey, "json").catch(() => null);
   if (cached && cached.from === from.slice(0, 13)) return cached;
-  const query = "query($zone:String!,$from:DateTime!,$to:DateTime!){viewer{zones(filter:{zoneTag:$zone}){firewallEventsAdaptiveGroups(limit:1000,filter:{datetime_geq:$from,datetime_lt:$to},orderBy:[count_DESC]){count dimensions{action source clientCountryName clientIP clientRequestPath userAgent}}}}}";
+  const query = "query($zone:String!,$from:DateTime!,$to:DateTime!){viewer{zones(filter:{zoneTag:$zone}){firewallEventsAdaptiveGroups(limit:1000,filter:{datetime_geq:$from,datetime_lt:$to},orderBy:[count_DESC]){count dimensions{action source clientCountryName clientIP clientAsn clientRequestHTTPHost clientRequestPath userAgent}}}}}";
   const actions = {}, sources = {}, countries = {}; let events = 0, zones = 0, deniedZones = [], windowsOk = 0;
   const windows = range === "7d" ? 7 : 1;
   for (const zoneTag of CF_ZONE_IDS) {
@@ -2458,7 +2472,7 @@ async function cloudflareEdgeSummary(env, range) {
       zoneOk = true; windowsOk++;
       for (const zone of (body.data.viewer?.zones || [])) for (const row of (zone.firewallEventsAdaptiveGroups || [])) {
         const n = Number(row.count || 0), d = row.dimensions || {}, action = String(d.action || "unknown").toLowerCase(), source = String(d.source || "unknown"), country = String(d.clientCountryName || "unknown"), ua = String(d.userAgent || "");
-        if (/Cloudflare-Healthchecks\/1\.0/i.test(ua) || String(d.clientRequestPath || "") === "/__diag") continue;
+        if (isCloudflareMonitorEdge(d) || String(d.clientRequestPath || "") === "/__diag") continue;
         events += n; actions[action] = (actions[action] || 0) + n; sources[source] = (sources[source] || 0) + n; countries[country] = (countries[country] || 0) + n;
       }
     }
@@ -2479,7 +2493,7 @@ async function cloudflareForensics(env, range) {
   if (cached && cached.from === from.slice(0, 13)) return cached;
   const query = "query($zone:String!,$from:DateTime!,$to:DateTime!){viewer{zones(filter:{zoneTag:$zone}){httpRequestsAdaptiveGroups(limit:1000,filter:{datetime_geq:$from,datetime_leq:$to},orderBy:[count_DESC]){count dimensions{clientIP clientCountryName clientAsn clientASNDescription clientRequestHTTPHost clientRequestPath clientRequestHTTPMethodName userAgent coloCode edgeResponseStatus securityAction securitySource verifiedBotCategory}}}}}";
   const attackQuery = "query($zone:String!,$from:DateTime!,$to:DateTime!){viewer{zones(filter:{zoneTag:$zone}){firewallEventsAdaptiveGroups(limit:1000,filter:{datetime_geq:$from,datetime_leq:$to},orderBy:[count_DESC]){count dimensions{action source clientCountryName clientIP clientAsn clientRequestHTTPHost clientRequestPath userAgent}}}}}";
-  const basicQuery = "query($zone:String!,$from:DateTime!,$to:DateTime!){viewer{zones(filter:{zoneTag:$zone}){httpRequestsAdaptiveGroups(limit:1000,filter:{datetime_geq:$from,datetime_leq:$to},orderBy:[count_DESC]){count dimensions{clientIP clientCountryName clientRequestHTTPHost clientRequestPath clientRequestHTTPMethodName userAgent coloCode edgeResponseStatus securityAction securitySource verifiedBotCategory}}}}}";
+  const basicQuery = "query($zone:String!,$from:DateTime!,$to:DateTime!){viewer{zones(filter:{zoneTag:$zone}){httpRequestsAdaptiveGroups(limit:1000,filter:{datetime_geq:$from,datetime_leq:$to},orderBy:[count_DESC]){count dimensions{clientIP clientCountryName clientAsn clientRequestHTTPHost clientRequestPath clientRequestHTTPMethodName userAgent coloCode edgeResponseStatus securityAction securitySource verifiedBotCategory}}}}}";
   const byIp = {}, byPath = {}, byCountry = {}, byAsn = {}, byHost = {}, mitigated = {}, skipped = [];
   let events = 0, attackEvents = 0, availableZones = 0, attackZones = 0, capped = false;
   const add = (map, key, n) => { key = String(key || "unknown"); map[key] = (map[key] || 0) + n; };
@@ -2504,7 +2518,7 @@ async function cloudflareForensics(env, range) {
     if ((http?.httpRequestsAdaptiveGroups?.length || 0) >= 1000 || (firewall?.firewallEventsAdaptiveGroups?.length || 0) >= 1000) capped = true;
     for (const row of (http?.httpRequestsAdaptiveGroups || [])) {
       const n = Number(row.count || 0), d = row.dimensions || {}, ip = String(d.clientIP || "unknown"), path = String(d.clientRequestPath || ""), ua = String(d.userAgent || "");
-      if (/Cloudflare-Healthchecks\/1\.0/i.test(ua) || path === "/__diag" || path === "/__diag/") continue;
+      if (isCloudflareMonitorEdge(d) || path === "/__diag" || path === "/__diag/") continue;
       events += n; add(byHost, d.clientRequestHTTPHost, n);
       if (d.clientRequestHTTPHost === "play.scotthome.xyz") continue; // Keep ordinary public-app activity aggregate only.
       add(byPath, path, n); add(byCountry, d.clientCountryName, n); add(byAsn, d.clientAsn || "unknown", n);
@@ -2513,7 +2527,7 @@ async function cloudflareForensics(env, range) {
     }
     for (const row of (firewall?.firewallEventsAdaptiveGroups || [])) {
         const n = Number(row.count || 0), d = row.dimensions || {}, ip = String(d.clientIP || "unknown"), action = String(d.action || "unknown").toLowerCase(), ua = String(d.userAgent || "");
-        if (/Cloudflare-Healthchecks\/1\.0/i.test(ua) || String(d.clientRequestPath || "") === "/__diag") continue;
+        if (isCloudflareMonitorEdge(d) || String(d.clientRequestPath || "") === "/__diag") continue;
         if (!/^(block|challenge|managed_challenge|js_challenge)$/.test(action)) continue;
         attackEvents += n; add(mitigated, action, n);
         if (ip !== "unknown") {
@@ -2772,7 +2786,7 @@ async function healthCheck(env) {
   }
   let accuracy = null;
   if (env.DB) {
-    const rows = (await env.DB.prepare("SELECT action, SUM(weight) n FROM events WHERE ts > ? GROUP BY action").bind(now - 86400e3).all().catch(() => ({ results: [] }))).results || [];
+    const rows = (await env.DB.prepare(`SELECT action, SUM(weight) n FROM events WHERE ts > ? AND ${MONITOR_D1} GROUP BY action`).bind(now - 86400e3).all().catch(() => ({ results: [] }))).results || [];
     const by = Object.fromEntries(rows.map((r) => [r.action, Number(r.n) || 0]));
     const challenged = by.challenge || 0, solved = by.verified || 0;
     // Every solved challenge is a real person who was stopped: the solve rate is the false-positive signal.
