@@ -2880,6 +2880,15 @@ const gateway = {
     }
     const ip = client.ip;
     if (url.hostname === env.DASH_HOST) return dashboard(request, env, ctx);
+    // Cloudflare's own health checks can be classified as verified bots. The
+    // dedicated monitor checks the same synthetic page as / without granting
+    // crawler access to any other route or filling the incident log.
+    if (url.hostname === "play.scotthome.xyz" && url.pathname === "/__gw/healthz" &&
+        !url.search && request.method === "GET" &&
+        typeof env.HEALTHCHECK_TOKEN === "string" && env.HEALTHCHECK_TOKEN.length >= 32 &&
+        request.headers.get("x-gateway-healthcheck") === env.HEALTHCHECK_TOKEN) {
+      return playDummyResponse(request, new URL("https://play.scotthome.xyz/"));
+    }
     const isTrap = (await trapHosts(env)).has(url.hostname.toLowerCase());
     const dummyActive=(url.hostname==="play.scotthome.xyz" && Date.now()<PLAY_DUMMY_UNTIL) || isTrap;
     const ua = request.headers.get("user-agent") || "";
