@@ -52,6 +52,8 @@ test('only repeated unlisted web probes reach the abuse report API',async()=>{
     assert.equal(calls.length,1);
     assert.equal(calls[0].url,'https://api.abuseipdb.com/api/v2/report');
     assert.equal(calls[0].opts.body.get('categories'),'21');
+    assert.match(calls[0].opts.body.get('timestamp'),/^\d{4}-\d\d-\d\dT/);
+    assert.match(calls[0].opts.body.get('comment'),/audit\.example.*HTTPS \(port 443\).*GET request was blocked with HTTP 403/);
     assert(!calls[0].opts.body.toString().includes('.env'));
     assert.equal(JSON.parse(kv.data.get('abuse-report:8.8.8.8')).state,'reported');
     await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,{distinctProbes:1},score,req(false),null);

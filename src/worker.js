@@ -2061,8 +2061,12 @@ async function reportConfirmedScanner(env, ip, index, evidence, behavior, sc, re
   // A failed or budget-exhausted lookup cannot prove the address is unlisted.
   if (reputation?.none !== 1) return;
   if (!await env.RATE.get(env.RATE.idFromName("abuseipdb-budget")).reserveExternal("report",ip,100)) return;
-  const body=new URLSearchParams({ip,categories:"21",comment:"Blocked repeated web application probes across " +
-    Math.min(behavior.distinctProbes,500) + " distinct protected paths within five minutes. No request content shared."});
+  const target=new URL(request.url), observedAt=new Date().toISOString();
+  const comment="At " + observedAt + ", this IP made at least " + Math.min(behavior.distinctProbes,500) +
+    " distinct web application probe requests within five minutes against " + target.hostname +
+    " over HTTPS (port 443). The observed " + request.method + " request was blocked with HTTP 403.";
+  // Do not publish raw paths, queries, headers or bodies; they may contain private data.
+  const body=new URLSearchParams({ip,categories:"21",comment,timestamp:observedAt});
   try {
     const response=await fetch("https://api.abuseipdb.com/api/v2/report",{method:"POST",headers:{Key:env.ABUSEIPDB_KEY,Accept:"application/json","content-type":"application/x-www-form-urlencoded"},body,signal:AbortSignal.timeout(3000)});
     await env.INTEL.put("abuse-report:"+ip,JSON.stringify({state:response.ok?"reported":"failed",status:response.status,at:Date.now(),category:21}),{expirationTtl:172800});
