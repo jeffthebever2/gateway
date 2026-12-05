@@ -1689,7 +1689,7 @@ function patchDashboardHtml(html, edits) { return edits.reduce((u, [a,b]) => u.i
 const DASH_ENRICH_FIXES = [
   ["return{ip:g,ver:g.indexOf","return{ip:g,breakdown:t.breakdown,fieldSources:t.fieldSources,abuseReport:t.abuseReport,manualReport:t.manualReport,reportEvidenceUnavailable:t.reportEvidenceUnavailable,ver:g.indexOf"],
   ["var e=t.summary||{},n=t.cloudflare||{},a=t.external||{}", "var e=t.summary||{},n=t.breakdown||t.cloudflare||{},a=t.external||{}"],
-  ["e.innerHTML='<div class=\"hero\">","e.innerHTML='<div style=\"padding:12px 24px;color:var(--mu)\">Registered network: '+i(t.breakdown?.networkOwner||'unknown')+' · Registered country: '+i(t.breakdown?.registeredCountry||'unknown')+' · Data sources: '+i([...new Set(Object.values(t.fieldSources||{}))].join(', ')||'none')+' · Abuse report: '+i(t.abuseReport?.state==='reported'?'Accepted by AbuseIPDB':t.abuseReport?.state==='failed'?'Last Gateway submission failed':'No recent Gateway submission record')+'</div>'+ (t.manualReport ? '<details style=\"margin:0 24px 12px\"><summary>Review evidence for a manual AbuseIPDB report</summary><p>Category: Web App Attack. Use the UTC time in the draft. Nothing is submitted until you confirm on AbuseIPDB.</p><textarea readonly rows=\"4\" style=\"width:100%\" aria-label=\"Redacted report draft\">'+i(t.manualReport.comment)+'</textarea><p><a class=\"btn\" style=\"display:inline-block\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://www.abuseipdb.com/report?ip='+encodeURIComponent(t.ip)+'\">Report to AbuseIPDB ↗</a></p></details>' : '<p style=\"margin:0 24px 12px\">Manual report unavailable: '+i(t.abuseReport?.state==='reported'&&Date.now()-Number(t.abuseReport.at)<86400000?'the Gateway already submitted a report in the last 24 hours.':t.reportEvidenceUnavailable?'the evidence lookup failed. Try again.':'not enough corroborating probe evidence in the recent records.')+'</p>') + '<div class=\"hero\">"],
+  ["e.innerHTML='<div class=\"hero\">","e.innerHTML='<div style=\"padding:12px 24px;color:var(--mu)\">Registered network: '+i(t.breakdown?.networkOwner||'unknown')+' · Registered country: '+i(t.breakdown?.registeredCountry||'unknown')+' · Data sources: '+i([...new Set(Object.values(t.fieldSources||{}))].join(', ')||'none')+' · Abuse report: '+i(t.abuseReport?.state==='reported'?'Accepted by AbuseIPDB':t.abuseReport?.state==='failed'?'Last Gateway submission failed':t.abuseReport?.state==='unconfirmed'?'Last submission unconfirmed':'No recent Gateway submission record')+'</div>'+ (t.manualReport ? '<details style=\"margin:0 24px 12px\"><summary>Review evidence for a manual AbuseIPDB report</summary><p>Category: Web App Attack. Review this redacted draft before sending it to AbuseIPDB.</p><textarea readonly rows=\"4\" style=\"width:100%\" aria-label=\"Redacted report draft\">'+i(t.manualReport.comment)+'</textarea><p><button type=\"button\" class=\"btn\" data-abuse-report-ip=\"'+encodeURIComponent(t.ip)+'\">Submit to AbuseIPDB</button> <span role=\"status\" data-abuse-report-status></span></p></details>' : '<p style=\"margin:0 24px 12px\">Manual report unavailable: '+i(t.abuseReport?.state==='reported'&&Date.now()-Number(t.abuseReport.at)<86400000?'the Gateway already submitted a report in the last 24 hours.':t.reportEvidenceUnavailable?'the evidence lookup failed. Try again.':'not enough corroborating probe evidence in the recent records.')+'</p>') + '<div class=\"hero\">"],
 ];
 // Executable dashboard fragments are approved in Worker code, not by mutable KV metadata.
 // Update these digests only with a reviewed dashboard bundle; a mismatch uses the built-in dashboard.
@@ -1721,6 +1721,7 @@ async function loadDashCC(env) {
     if (parts.every((p) => p) && html.startsWith("<!doctype") && html.trimEnd().endsWith("</html>")) {
       let extra = add.every((p) => p) ? patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(add.join(""), DASH_OVERLAY_FIXES), DASH_OVERLAY_OUTCOME_FIXES), DASH_UI_FOLLOWUP_OVERLAY_FIXES), DASH_ALLOWED_ORIGIN_OVERLAY_FIXES) : "";
       extra = patchDashboardHtml(extra, DASH_ENRICH_FIXES);
+      if (extra) extra += "<script>\ndocument.addEventListener(\"click\", async function(event) {\n  const btn=event.target.closest?.(\"button[data-abuse-report-ip]\");\n  if (!btn || btn.disabled) return;\n  const panel=btn.closest(\"details\"), draft=panel?.querySelector(\"textarea\"), status=panel?.querySelector(\"[data-abuse-report-status]\");\n  if (!draft || !status) return;\n  const ip=decodeURIComponent(btn.dataset.abuseReportIp);\n  if (!window.confirm(\"Submit this reviewed report for \"+ip+\" to AbuseIPDB?\")) return;\n  btn.disabled=true;status.textContent=\"Submitting…\";\n  try {\n    const r=await fetch(\"/api/abuse-report\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({ip,reviewedComment:draft.value})});\n    const result=await r.json();\n    status.textContent=result.state===\"reported\"?\"Accepted by AbuseIPDB.\":result.error||\"Submission could not be confirmed.\";\n    if (result.state===\"reported\") btn.textContent=\"Report accepted\";\n    else if (result.state!==\"already_reported\") btn.disabled=false;\n  } catch {status.textContent=\"Submission could not be confirmed. Check My Reports before retrying.\";btn.disabled=false;}\n});\n</script>";
       html = patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(html, DASH_MAIN_FIXES), DASH_OUTCOME_FIXES), DASH_UI_FOLLOWUP_MAIN_FIXES)
       html = patchDashboardHtml(html, DASH_ALLOWED_ORIGIN_MAIN_FIXES);
       const at = html.lastIndexOf("</body>");
@@ -1873,11 +1874,15 @@ function manualAbuseReport(ip, events, report, now = Date.now()) {
     if (distinct < 2) continue;
     const start = new Date(Math.min(...window.map(h => h.ts))).toISOString();
     const end = new Date(latest.ts).toISOString();
-    return { comment: "From " + start + " to " + end + " (UTC), this source made at least " + distinct +
+    return { timestamp:start, comment: "From " + start + " to " + end + " (UTC), this source made at least " + distinct +
       " requests to distinct web application probe targets on " + latest.host +
       ". Our gateway returned HTTP 403 for the recorded requests and did not contact the origin." };
   }
   return null;
+}
+
+async function readManualReportEvidence(env,ip) {
+  return env.DB.prepare(`SELECT ts,host,path,method,status,action,reasons,origin_contacted,suspicious,verified_bot,verified_bot_category FROM events WHERE ip=? AND ts>? AND action='block' AND status=403 AND suspicious=1 AND origin_contacted=0 AND COALESCE(verified_bot,0)=0 AND COALESCE(verified_bot_category,'')='' AND (reasons LIKE '%threat:probe path%' OR reasons LIKE '%threat:exploit-like path%') AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip,Date.now()-7*86400000).all().catch(()=>null);
 }
 
 async function getIPDetails(env, ip, ctx) {
@@ -1885,7 +1890,7 @@ async function getIPDetails(env, ip, ctx) {
   const [summaryRows, eventRows, reportRows] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) hits, SUM(CASE WHEN action IN ('block','challenge') THEN weight ELSE 0 END) mitigated, MAX(score) max_score, MAX(threat_score) threat_score, MAX(automation_score) automation_score, MAX(behavior_score) behavior_score, MAX(confidence) confidence, MAX(ts) last, MAX(city) city, MAX(region) region, MAX(country) country, MAX(asn) asn, MAX(asorg) asorg, MAX(colo) colo, MAX(latitude) latitude, MAX(longitude) longitude, MAX(timezone) timezone, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ip=? AND ts>? AND ${MONITOR_D1}`).bind(ip, since).all(),
     env.DB.prepare(`SELECT ts,host,path,ua,method,status,score,threat_score,automation_score,behavior_score,confidence,action,reasons,city,region,country,asn,asorg,colo,latitude,longitude,timezone,mitigation_source,detector_decision,delivery,origin_contacted,suspicious,coverage_code,policy_version,ray_id,verified_bot,verified_bot_category FROM events WHERE ip=? AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip).all(),
-    env.DB.prepare(`SELECT ts,host,path,method,status,action,reasons,origin_contacted,suspicious,verified_bot,verified_bot_category FROM events WHERE ip=? AND ts>? AND action='block' AND status=403 AND suspicious=1 AND origin_contacted=0 AND COALESCE(verified_bot,0)=0 AND COALESCE(verified_bot_category,'')='' AND (reasons LIKE '%threat:probe path%' OR reasons LIKE '%threat:exploit-like path%') AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip,since).all().catch(()=>null)
+    readManualReportEvidence(env,ip)
   ]);
   const idx = await getIndex(env, ctx);
   let mask = 0;
@@ -2115,14 +2120,20 @@ async function reportConfirmedScanner(env, ip, evidence, behavior, sc, request, 
   const comment="At " + observed.observedAt + ", this IP made at least " + observed.count +
     " distinct blocked web application probe requests within five minutes against " + observed.host +
     " over HTTPS (port 443). The observed " + request.method + " request matched a " + indicator + " and was blocked with HTTP 403.";
-  // Do not publish raw paths, queries, headers or bodies; they may contain private data.
-  const body=new URLSearchParams({ip,categories:"21",comment,timestamp:observed.observedAt});
+  await submitAbuseReport(env,ip,comment,observed.observedAt);
+}
+async function submitAbuseReport(env,ip,comment,timestamp) {
+  // Do not publish raw paths, queries, headers or bodies.
+  const body=new URLSearchParams({ip,categories:"21",comment,timestamp});
+  let state="unconfirmed", status=null;
   try {
     const response=await fetch("https://api.abuseipdb.com/api/v2/report",{method:"POST",headers:{Key:env.ABUSEIPDB_KEY,Accept:"application/json","content-type":"application/x-www-form-urlencoded"},body,signal:AbortSignal.timeout(3000)});
+    status=response.status;
     const result=response.ok ? await response.json().catch(()=>null) : null;
-    const confirmedIp=canonicalClientIp(result?.data?.ipAddress);
-    await env.INTEL.put("abuse-report:"+ip,JSON.stringify({state:response.ok && confirmedIp===ip?"reported":"failed",status:response.status,at:Date.now(),category:21}),{expirationTtl:172800});
-  } catch { await env.INTEL.put("abuse-report:"+ip,JSON.stringify({state:"failed",at:Date.now(),category:21}),{expirationTtl:172800}).catch(()=>{}); }
+    state=response.ok && canonicalClientIp(result?.data?.ipAddress)===ip ? "reported" : response.ok ? "unconfirmed" : "failed";
+  } catch {}
+  await env.INTEL.put("abuse-report:"+ip,JSON.stringify({state,status,at:Date.now(),category:21}),{expirationTtl:172800}).catch(()=>{});
+  return {state,status};
 }
 /* ---------- Crawler verification, tripwires, honeypot ---------- */
 const CRAWLER_SRC = { google: ["https://developers.google.com/static/search/apis/ipranges/googlebot.json", "https://developers.google.com/static/search/apis/ipranges/special-crawlers.json", "https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers.json"], bing: ["https://www.bing.com/toolbox/bingbot.json"], apple: ["https://search.developer.apple.com/applebot.json"] };
@@ -2731,7 +2742,7 @@ async function dashboard(request, env, ctx) {
     } catch { return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
   }
   if (url.pathname.startsWith("/api/") && env.RATE && isPublicLookupIp(dashboardIp)) {
-    const apiLimit = url.pathname === "/api/ip" ? 20 : url.pathname === "/api/refresh" ? 3 : 120;
+    const apiLimit = url.pathname === "/api/abuse-report" ? 6 : url.pathname === "/api/ip" ? 20 : url.pathname === "/api/refresh" ? 3 : 120;
     const apiHits = await env.RATE.get(env.RATE.idFromName(dashboardIp + "|dashboard:" + url.pathname)).hit().catch(() => apiLimit + 1);
     if (apiHits > apiLimit) return Response.json({ error: "Dashboard API rate limit exceeded." }, { status: 429, headers: { "retry-after": "60", "cache-control": "no-store" } });
   }
@@ -2777,6 +2788,26 @@ async function dashboard(request, env, ctx) {
     return Response.json(await generateIpAnalysis(env,input),{headers:{"cache-control":"no-store"}});
   }
   if (url.pathname === "/api/ip") { const ip = canonicalClientIp((url.searchParams.get("ip") || "").trim()); if (!ip || !isPublicLookupIp(ip)) return Response.json({ error: "Only a public IPv4 or IPv6 address can be looked up." }, { status: 400 }); return Response.json(await getIPDetails(env, ip, ctx), { headers: { "cache-control": "no-store" } }); }
+  if (url.pathname === "/api/abuse-report" && request.method === "POST") {
+    const answer=(body,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store"}});
+    const bytes=await boundedBody(request,2048);
+    if (!bytes) return answer({error:"Report request too large."},413);
+    let body; try { body=JSON.parse(new TextDecoder().decode(bytes)); } catch { return answer({error:"Invalid report request."},400); }
+    const ip=canonicalClientIp(body?.ip);
+    if (!ip || !isPublicLookupIp(ip) || typeof body?.reviewedComment !== "string") return answer({error:"Open the IP details and review the report first."},400);
+    if (!env.RATE || !env.ABUSEIPDB_KEY) return answer({error:"AbuseIPDB reporting is not configured."},503);
+    const previous=await env.INTEL.get("abuse-report:"+ip,"json").catch(()=>undefined);
+    if (previous===undefined) return answer({error:"Report history is unavailable; nothing was submitted."},503);
+    if (previous?.state==="reported" && Date.now()-Number(previous.at)<86400000) return answer({state:"already_reported",error:"Already accepted in the last 24 hours."},409);
+    const reportRows=await readManualReportEvidence(env,ip);
+    if (!reportRows) return answer({error:"Evidence lookup failed; nothing was submitted."},503);
+    const reviewed=manualAbuseReport(ip,reportRows.results||[],previous);
+    if (!reviewed || reviewed.comment!==body.reviewedComment) return answer({error:"Evidence changed or is no longer sufficient. Reopen the IP details and review it again."},409);
+    if (!await env.RATE.get(env.RATE.idFromName("abuseipdb-budget")).reserveExternal("report",ip,100)) return answer({error:"Already attempted today, or the report limit was reached."},429);
+    const result=await submitAbuseReport(env,ip,reviewed.comment,reviewed.timestamp);
+    if (result.state==="reported") return answer({state:"reported"});
+    return answer({state:result.state,error:result.status===429?"AbuseIPDB rate-limited the request.":result.status?"AbuseIPDB did not confirm acceptance (HTTP "+result.status+").":"Submission could not be confirmed. Check My Reports before retrying."},502);
+  }
   if (url.pathname === "/api/config" && request.method === "POST") { const b = await request.json().catch(() => ({})); const priv = (Array.isArray(b.private) ? b.private : []).map(String).filter((h) => /^[a-z0-9.-]{3,100}$/.test(h)).slice(0, 20); const cfg = await kvJson(env, "cfg", {}); await env.INTEL.put("cfg", JSON.stringify({ ...cfg, private: priv.filter(h => !PRO_HOSTS.has(h)) })); const l = await kvJson(env, "learn", {}); l.private = priv.filter(h => !PRO_HOSTS.has(h)); await env.INTEL.put("learn", JSON.stringify(l)); learnCache = { at: 0, v: null }; return Response.json({ private: l.private }, { headers: { "cache-control": "no-store" } }); }
   if (url.pathname === "/api/learn" && request.method === "POST") return Response.json(await learnFromTraffic(env), { headers: { "cache-control": "no-store" } });
   if (url.pathname === "/api/drill" && request.method === "POST") {
