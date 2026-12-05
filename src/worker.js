@@ -1688,7 +1688,7 @@ const DASH_ALLOWED_ORIGIN_OVERLAY_FIXES = [["function h(t){","function h(t){if(t
 function patchDashboardHtml(html, edits) { return edits.reduce((u, [a,b]) => u.includes(a) ? u.replace(a, () => b) : u, html); }
 const DASH_ENRICH_FIXES = [
   ["var e=t.summary||{},n=t.cloudflare||{},a=t.external||{}", "var e=t.summary||{},n=t.breakdown||t.cloudflare||{},a=t.external||{}"],
-  ["e.innerHTML='<div class=\"hero\">","e.innerHTML='<div style=\"padding:12px 24px;color:var(--mu)\">Registered network: '+i(t.breakdown?.networkOwner||'unknown')+' · Registered country: '+i(t.breakdown?.registeredCountry||'unknown')+' · Data sources: '+i([...new Set(Object.values(t.fieldSources||{}))].join(', ')||'none')+' · Abuse report: '+i(t.abuseReport?.state==='reported'?'Accepted by AbuseIPDB':t.abuseReport?.state==='failed'?'Last Gateway submission failed':'No recent Gateway submission record')+'</div>'+ (t.manualReport ? '<details style=\"margin:0 24px 12px\"><summary>Review evidence for a manual AbuseIPDB report</summary><p>Category: Web App Attack. Use the UTC time in the draft. Nothing is submitted until you confirm on AbuseIPDB.</p><textarea readonly rows=\"4\" style=\"width:100%\" aria-label=\"Redacted report draft\">'+i(t.manualReport.comment)+'</textarea><p><a class=\"btn\" style=\"display:inline-block\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://www.abuseipdb.com/report?ip='+encodeURIComponent(t.ip)+'\">Report to AbuseIPDB ↗</a></p></details>' : '<p style=\"margin:0 24px 12px\">Manual report unavailable: no corroborating probe evidence in the recent records, or the Gateway already submitted a report recently.</p>') + '<div class=\"hero\">"],
+  ["e.innerHTML='<div class=\"hero\">","e.innerHTML='<div style=\"padding:12px 24px;color:var(--mu)\">Registered network: '+i(t.breakdown?.networkOwner||'unknown')+' · Registered country: '+i(t.breakdown?.registeredCountry||'unknown')+' · Data sources: '+i([...new Set(Object.values(t.fieldSources||{}))].join(', ')||'none')+' · Abuse report: '+i(t.abuseReport?.state==='reported'?'Accepted by AbuseIPDB':t.abuseReport?.state==='failed'?'Last Gateway submission failed':'No recent Gateway submission record')+'</div>'+ (t.manualReport ? '<details style=\"margin:0 24px 12px\"><summary>Review evidence for a manual AbuseIPDB report</summary><p>Category: Web App Attack. Use the UTC time in the draft. Nothing is submitted until you confirm on AbuseIPDB.</p><textarea readonly rows=\"4\" style=\"width:100%\" aria-label=\"Redacted report draft\">'+i(t.manualReport.comment)+'</textarea><p><a class=\"btn\" style=\"display:inline-block\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://www.abuseipdb.com/report?ip='+encodeURIComponent(t.ip)+'\">Report to AbuseIPDB ↗</a></p></details>' : '<p style=\"margin:0 24px 12px\">Manual report unavailable: '+i(t.abuseReport?.state==='reported'&&Date.now()-Number(t.abuseReport.at)<86400000?'the Gateway already submitted a report in the last 24 hours.':t.reportEvidenceUnavailable?'the evidence lookup failed. Try again.':'not enough corroborating probe evidence in the recent records.')+'</p>') + '<div class=\"hero\">"],
 ];
 // Executable dashboard fragments are approved in Worker code, not by mutable KV metadata.
 // Update these digests only with a reviewed dashboard bundle; a mismatch uses the built-in dashboard.
@@ -1862,7 +1862,7 @@ function manualAbuseReport(ip, events, report, now = Date.now()) {
       const target = new URL(raw, "https://" + host);
       if (target.hostname !== host) continue;
       const e = requestEvidence(target, String(row.method || "GET"));
-      if (e.pathKey && (e.probe || e.suspiciousText)) hits.push({ ts, host, path: e.pathKey });
+      if (e.pathKey && (e.probe || e.suspiciousText || /\bthreat:(?:probe path|exploit-like path)\b/.test(String(row.reasons || "")))) hits.push({ ts, host, path: e.pathKey });
     } catch { /* malformed historical targets are not evidence */ }
   }
   hits.sort((a,b) => b.ts - a.ts);
@@ -1881,9 +1881,10 @@ function manualAbuseReport(ip, events, report, now = Date.now()) {
 
 async function getIPDetails(env, ip, ctx) {
   const since = Date.now() - 7 * 86400e3;
-  const [summaryRows, eventRows] = await Promise.all([
+  const [summaryRows, eventRows, reportRows] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) hits, SUM(CASE WHEN action IN ('block','challenge') THEN weight ELSE 0 END) mitigated, MAX(score) max_score, MAX(threat_score) threat_score, MAX(automation_score) automation_score, MAX(behavior_score) behavior_score, MAX(confidence) confidence, MAX(ts) last, MAX(city) city, MAX(region) region, MAX(country) country, MAX(asn) asn, MAX(asorg) asorg, MAX(colo) colo, MAX(latitude) latitude, MAX(longitude) longitude, MAX(timezone) timezone, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ip=? AND ts>? AND ${MONITOR_D1}`).bind(ip, since).all(),
-    env.DB.prepare(`SELECT ts,host,path,ua,method,status,score,threat_score,automation_score,behavior_score,confidence,action,reasons,city,region,country,asn,asorg,colo,latitude,longitude,timezone,mitigation_source,detector_decision,delivery,origin_contacted,suspicious,coverage_code,policy_version,ray_id,verified_bot,verified_bot_category FROM events WHERE ip=? AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip).all()
+    env.DB.prepare(`SELECT ts,host,path,ua,method,status,score,threat_score,automation_score,behavior_score,confidence,action,reasons,city,region,country,asn,asorg,colo,latitude,longitude,timezone,mitigation_source,detector_decision,delivery,origin_contacted,suspicious,coverage_code,policy_version,ray_id,verified_bot,verified_bot_category FROM events WHERE ip=? AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip).all(),
+    env.DB.prepare(`SELECT ts,host,path,method,status,action,reasons,origin_contacted,suspicious,verified_bot,verified_bot_category FROM events WHERE ip=? AND ts>? AND action='block' AND status=403 AND suspicious=1 AND origin_contacted=0 AND COALESCE(verified_bot,0)=0 AND COALESCE(verified_bot_category,'')='' AND (reasons LIKE '%threat:probe path%' OR reasons LIKE '%threat:exploit-like path%') AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip,since).all().catch(()=>null)
   ]);
   const idx = await getIndex(env, ctx);
   let mask = 0;
@@ -1928,7 +1929,7 @@ async function getIPDetails(env, ip, ctx) {
     ip,
     summary: { hits: row.hits || 0, mitigated: row.mitigated || 0, maxScore: row.max_score, threatScore: row.threat_score, automationScore: row.automation_score, behaviorScore: row.behavior_score, confidence: row.confidence, last: row.last || 0, mitigations: row.mitigations || "" },
     cloudflare: { city: row.city || "", region: row.region || "", country: row.country || "", asn: row.asn || null, asorg: row.asorg || "", colo: row.colo || "", latitude: row.latitude, longitude: row.longitude, timezone: row.timezone || "" },
-    breakdown, fieldSources, abuseReport:report, manualReport:manualAbuseReport(ip,eventData,report),
+    breakdown, fieldSources, abuseReport:report, manualReport:manualAbuseReport(ip,reportRows?.results || [],report), reportEvidenceUnavailable:reportRows == null,
     localThreatIntel: { score: feedScore, confidence: feedConfidence, sources: feedHits.length, matches: feedHits },
     external,
     behavior,
