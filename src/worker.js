@@ -2067,19 +2067,16 @@ async function confirmedReportEvidence(env, ip, request, evidence) {
   } catch { return null; }
   return paths.size >= 2 ? { count:paths.size, host:target.hostname, observedAt:new Date(now).toISOString() } : null;
 }
-async function reportConfirmedScanner(env, ip, index, evidence, behavior, sc, request, crawler) {
+async function reportConfirmedScanner(env, ip, evidence, behavior, sc, request, crawler) {
   if (env.ABUSEIPDB_REPORT_ENABLED !== "true" || !env.ABUSEIPDB_KEY || !env.RATE ||
-      !isPublicLookupIp(ip) || !index.available || !evidence.suspicious ||
+      !isPublicLookupIp(ip) || !evidence.suspicious ||
       behavior.distinctProbes < 2 || sc.confidence < 65 || sc.threatScore < 45 ||
       crawler === "verified" || request.cf?.botManagement?.verifiedBot === true || request.cf?.verifiedBotCategory) return;
-  const mask=ip.includes(":") ? lookup6(index.v6||{},ipv6Words(ip)||[]) : lookup(index.v4,ip4ToInt(ip));
-  if (mask) return; // No duplicate reports for IPs already on a local threat feed.
+  // Decide from local incident evidence; neither local lists nor AbuseIPDB history are a report gate.
   const observed=await confirmedReportEvidence(env,ip,request,evidence);
   if (!observed) return;
-  let reputation=await env.INTEL.get("rep:"+ip,"json").catch(()=>null);
-  if (!reputation) { await liveRep(env,ip); reputation=await env.INTEL.get("rep:"+ip,"json").catch(()=>null); }
-  // A failed or budget-exhausted lookup cannot prove the address is unlisted.
-  if (reputation?.none !== 1) return;
+  const previous=await env.INTEL.get("abuse-report:"+ip,"json").catch(()=>null);
+  if (previous?.state === "reported" && Date.now() - previous.at < 86400000) return;
   if (!await env.RATE.get(env.RATE.idFromName("abuseipdb-budget")).reserveExternal("report",ip,100)) return;
   const indicator=evidence.probe ? "web application probe path" : "exploit-like input pattern";
   const comment="At " + observed.observedAt + ", this IP made at least " + observed.count +
@@ -2273,7 +2270,7 @@ function attackKind(i) {
 }
 async function attackSummary(env, i) {
   const why = listedFor(i.reasons);
-  const fallback = "Attacker is " + attackKind(i) + "." + (why ? " Listed for: " + why + "." : "");
+  const fallback = "Attacker is " + attackKind(i) + "." + (why ? " Existing threat feed: " + why + "." : "");
   if (!env.AI) return fallback;
   try {
     const p = new Promise((resolve) => setTimeout(() => resolve(fallback), 3000));
@@ -2286,7 +2283,7 @@ async function attackSummary(env, i) {
 }
 function alertText(i, summary) {
   const status = i.action === "block" ? "MITIGATED - blocked with 403, nothing reached your site." : i.action ? "NOT BLOCKED - only " + i.action + "." : "Blocked.";
-  return status + " " + (i.ip || "?") + " (" + [i.country, i.asorg].filter(Boolean).join(", ") + ") on " + i.host + ". " + summary + " Score " + (i.score != null ? i.score : "?") + "/100. gw.scotthome.xyz";
+  return status + " " + (i.ip || "?") + " (" + [i.country, i.asorg].filter(Boolean).join(", ") + ") on " + i.host + ". " + summary + " Gateway score " + (i.score != null ? i.score : "?") + "/100. gw.scotthome.xyz";
 }
 function queueSendblueAlert(env, ctx, host, reason, info) {
   if (!env.RATE || !env.SENDBLUE_API_KEY_ID || !env.SENDBLUE_API_SECRET || !env.SENDBLUE_ALERT_TO) return;
@@ -3188,7 +3185,7 @@ const gateway = {
       setOutcomes(429); record(action,429);
       return new Response("Too many requests. Retry in 60 seconds.", { status:429, headers:{"retry-after":"60","cache-control":"no-store"} });
     }
-    if (action === "block") { setOutcomes(403); record(action, 403); if (!override) ctx.waitUntil(reportConfirmedScanner(env,ip,index,evidenceForRequest,behavior,sc,request,crawler).catch(()=>{})); if (!isAsset && sc.hardBlock && !override) queueSendblueAlert(env, ctx, url.hostname, "strong scanner or threat-intelligence evidence", { action: "block", ip, country: cf.country || "", asorg: cf.asOrganization || "", path: request.method + " " + url.pathname, ua, score: sc.score, reasons: sc.reasons.join("; ") }); return blockResponse(url.hostname, ip, ray, sc, cf.country); }
+    if (action === "block") { setOutcomes(403); record(action, 403); if (!override) ctx.waitUntil(reportConfirmedScanner(env,ip,evidenceForRequest,behavior,sc,request,crawler).catch(()=>{})); if (!isAsset && sc.hardBlock && !override) queueSendblueAlert(env, ctx, url.hostname, "strong scanner or threat-intelligence evidence", { action: "block", ip, country: cf.country || "", asorg: cf.asOrganization || "", path: request.method + " " + url.pathname, ua, score: sc.score, reasons: sc.reasons.join("; ") }); return blockResponse(url.hostname, ip, ray, sc, cf.country); }
     if (action === "challenge") { setOutcomes(403); record(action, 403); return challengeResponse(env, url.hostname, url.pathname + url.search, ray, sc); }
     // A decoy cannot turn a denial into a successful fake login response.
     if (honeyPath && !autoBlock && override?.action === "allow") return honeypot(request, env, ctx, url, ip, ua, cf, record, action);
