@@ -1411,6 +1411,117 @@ async function syncWafList(env) {
 }
 
 /* ---------- Dashboard ---------- */
+// Read-only investigation of already logged Worker incidents. No classification result
+// participates in scoring, WAF sync, auto-blocking or the existing attack mode.
+function classifyAttackEvent(row) {
+  const raw = String(row.path || "");
+  const match = /^([A-Z]+)\s+(\/\S*)/.exec(raw);
+  const path = (match ? match[2] : raw.startsWith("/") ? raw : "").toLowerCase();
+  const reasons = String(row.reasons || "").toLowerCase();
+  if (DISCOVERY_PROBE_RE.test(path) && !/exploit-like path|tripwire|honeypot/.test(reasons)) return null;
+  const direct = Number(row.suspicious) === 1 || /probe path|exploit-like path|tripwire|honeypot|trap host|decoy/.test(reasons) || row.action === "decoy";
+  if (!direct || !path || String(row.fingerprint || "").startsWith("drill:")) return null;
+  // Path and reason strings are observations, not evidence that the target runs the software.
+  if (/^\/(?:\.env(?:\.|\/|$)|\.git(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|.*(?:backup|credential|secret|db-dump))/i.test(path)) return { type:"secret-file probe", target:"secret or backup paths", evidence:"A request targeted a secret or backup path." };
+  if (/^\/(?:wp-login\.php|xmlrpc\.php|login(?:\/|$)|signin(?:\/|$)|api\/(?:v\d+\/)?(?:login|auth)(?:\/|$))/.test(path)) return { type:"login probing", target:"login routes", evidence:"A request targeted a login route or local login decoy." };
+  if (/^\/(?:wp-admin|wp-content|phpmyadmin|administrator|actuator|vendor\/phpunit|cgi-bin)(?:\/|$)/.test(path)) return { type:"software probing", target:"software-specific paths", evidence:"A request targeted a known software or administration path." };
+  if (/\.\.|%2e%2e|\/etc\/passwd|\/proc\/self\//i.test(path)) return { type:"traversal attempt", target:"file paths", evidence:"The recorded path contains traversal or local-file markers." };
+  if (/exploit-like path|request inspection: unsafe content/.test(reasons)) return { type:"possible exploit", target:"other routes", evidence:"The gateway recorded an exploit-like URL or inspection signal; the exact technique is unknown." };
+  if (/tripwire|trap host|honeypot/.test(reasons)) return { type:"trap interaction", target:"decoy routes", evidence:"The request interacted with a configured trap or decoy." };
+  if (/suspicious method/.test(reasons)) return { type:"unusual method", target:"other routes", evidence:"The gateway recorded an unusual HTTP method." };
+  return { type:"path scanning", target:"other routes", evidence:"The gateway recorded a suspicious path or request." };
+}
+
+function incidentId(key, first) {
+  let hash = 2166136261;
+  for (const char of key) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+  return "inc-" + first.toString(36) + "-" + (hash >>> 0).toString(36);
+}
+
+function summarizeAttackIncidents(rows, { now = Date.now(), capped = false } = {}) {
+  const byTarget = new Map(), all = [];
+  const sorted = [...rows].sort((a,b) => Number(a.ts) - Number(b.ts));
+  for (const row of sorted) {
+    const ts = Number(row.ts);
+    if (!Number.isFinite(ts) || ts < now - 86400e3 || ts > now + 60000) continue;
+    const category = classifyAttackEvent(row);
+    if (!category) continue;
+    const host = String(row.host || "").toLowerCase().slice(0, 120);
+    if (!/^[a-z0-9.-]{3,120}$/.test(host)) continue;
+    const key = host + "|" + category.type + "|" + category.target;
+    let current = byTarget.get(key);
+    // A quiet interval starts a new episode, rather than merging unrelated days.
+    if (!current || ts - current.last > 30 * 60000) {
+      current = { id:incidentId(key, ts), host, type:category.type, target:category.target,
+        evidence:category.evidence, first:ts, last:ts, requests:0, blocked:0, challenged:0,
+        other:0, originContacted:0, originNotContacted:0, originUnknown:0,
+        originStatuses:{}, sources:new Set(), fingerprints:new Set(), samplePaths:new Set() };
+      byTarget.set(key,current); all.push(current);
+    }
+    current.last = ts; current.requests++;
+    if (row.action === "block") current.blocked++;
+    else if (row.action === "challenge") current.challenged++;
+    else current.other++;
+    if (row.origin_contacted === 1 || row.origin_contacted === "1") {
+      current.originContacted++;
+      const status = Number(row.status);
+      if (Number.isInteger(status) && status >= 100 && status <= 599) current.originStatuses[status] = (current.originStatuses[status] || 0) + 1;
+    } else if (row.origin_contacted === 0 || row.origin_contacted === "0") current.originNotContacted++;
+    else current.originUnknown++;
+    if (row.ip && current.sources.size < 3001) current.sources.add(String(row.ip));
+    if (row.fingerprint && current.fingerprints.size < 3001) current.fingerprints.add(String(row.fingerprint));
+    if (current.samplePaths.size < 4) current.samplePaths.add(String(row.path || "").split("?",1)[0].slice(0,160));
+  }
+  const bySource = new Map();
+  for (const incident of all) for (const ip of incident.sources) {
+    if (!bySource.has(ip)) bySource.set(ip, []);
+    bySource.get(ip).push(incident);
+  }
+  const related = (incident) => {
+    const techniques = new Set();
+    for (const ip of incident.sources) for (const other of bySource.get(ip) || []) {
+      if (other.id !== incident.id && other.host === incident.host && other.type !== incident.type &&
+          other.first <= incident.last + 30 * 60000 && other.last >= incident.first - 30 * 60000) techniques.add(other.type);
+    }
+    return [...techniques].sort().slice(0, 4);
+  };
+  return { available:true, kind:"worker-incident-observations-v1", window:"24h", capped, truncatedGroups:Math.max(0,all.length-40),
+    note:"Worker-recorded suspicious requests only. Cloudflare edge events and sampled ordinary traffic are excluded. A request reaching the origin does not prove an exploit succeeded.",
+    incidents:all.sort((a,b) => b.last - a.last).slice(0,40).map(({sources,fingerprints,samplePaths,...r}) => ({ ...r, distinctIps:sources.size,
+      relatedTechniques:related({ ...r, sources }),
+      fingerprints:fingerprints.size, samplePaths:[...samplePaths], partial:capped, priority:r.originContacted>0?"review origin":r.requests>=5&&sources.size>=2?"coordinated probes":"observed",
+      suggestion:r.originContacted>0?"Check this route and its origin logs; the recorded status does not prove a vulnerability.":"Review this pattern and watch for repeats; no new rule was applied." })) };
+}
+
+async function readAttackIncidents(env) {
+  if (!env.DB) return { available:false, reason:"Incident database unavailable." };
+  const result = await env.DB.prepare(`SELECT ts,ip,host,path,action,status,reasons,origin_contacted,suspicious,fingerprint
+    FROM events WHERE ts > ? AND ${MONITOR_D1} AND (suspicious=1 OR reasons LIKE '%probe%' OR reasons LIKE '%exploit%' OR reasons LIKE '%tripwire%' OR reasons LIKE '%honeypot%' OR action='decoy')
+    AND COALESCE(fingerprint,'') NOT LIKE 'drill:%' ORDER BY ts DESC LIMIT 3001`).bind(Date.now()-86400e3).all();
+  const rows = result.results || [];
+  return summarizeAttackIncidents(rows.slice(0,3000), { capped:rows.length>3000 });
+}
+
+async function explainAttackIncident(env, incident) {
+  const facts = { type:incident.type, target:incident.target, host:incident.host, first:incident.first,
+    last:incident.last, requests:incident.requests, distinctIps:incident.distinctIps,
+    blocked:incident.blocked, challenged:incident.challenged, originContacted:incident.originContacted,
+    originUnknown:incident.originUnknown, originStatuses:incident.originStatuses,
+    evidence:incident.evidence, relatedTechniques:incident.relatedTechniques, partial:incident.partial === true };
+  const fallback = `${incident.requests} ${incident.type} request(s) against ${incident.host}. ${incident.blocked} blocked, ${incident.challenged} challenged; ${incident.originContacted} reached the origin. The observed requests do not establish intent or a successful exploit.`;
+  if (!env.AI) return { text:fallback, source:"recorded signals" };
+  try {
+    // Only fixed categories and bounded numerical facts go to the model. Never pass
+    // attacker-controlled paths, query strings, headers or request bodies as instructions.
+    const response = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", { messages:[
+      {role:"system",content:"Explain this observed web-security incident in 2 short sentences. Use only the JSON facts. A blocked request did not reach the origin. Origin contact and HTTP 200 do not establish a successful exploit. Do not claim intent, vulnerability, attribution, or that sampled data is complete."},
+      {role:"user",content:JSON.stringify(facts)}], max_tokens:150, temperature:0.1 });
+    const text = String(response?.response || "").trim().slice(0,1000);
+    if (text) return { text, source:"Workers AI" };
+  } catch {}
+  return { text:fallback, source:"recorded signals" };
+}
+
 async function stats(env, range) {
   const days = range === "7d" ? 7 : 1;
   const since = Date.now() - days * 86400e3;
@@ -2711,6 +2822,47 @@ function isNoiseTelemetry(request) {
   return false;
 }
 
+const ATTACK_INTELLIGENCE_PANEL = String.raw`<script>
+(function attackIntelligencePanel() {
+  const panel=document.createElement("section");
+  panel.style.cssText="margin:12px;padding:16px;border:1px solid currentColor;border-radius:8px;font:inherit";
+  const title=document.createElement("h2"); title.textContent="Attack intelligence · observe only";
+  title.style.cssText="margin:0 0 8px;font-size:20px"; panel.append(title);
+  const status=document.createElement("p"); status.setAttribute("role","status");
+  status.textContent="Grouping recorded suspicious requests…"; panel.append(status);
+  const list=document.createElement("div"); panel.append(list); document.body.prepend(panel);
+  const line=(parent,value,tag="div")=>{const el=document.createElement(tag);el.textContent=value;parent.append(el);return el};
+  const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),8000);
+  fetch("/api/incidents",{credentials:"same-origin",signal:controller.signal})
+    .then(r=>{if(!r.ok)throw Error("HTTP "+r.status);return r.json()})
+    .then(data=>{
+      if(!data.available){status.textContent=data.reason||"Incident evidence unavailable.";return}
+      const rows=data.incidents||[];
+      status.textContent="Last 24 hours · "+rows.length+" incident group(s) · existing security rules unchanged"+(data.capped?" · partial: only the latest 3,000 matching records":"")+(data.truncatedGroups?" · "+data.truncatedGroups+" older group(s) omitted":"")+". Worker observations only; Cloudflare edge events are separate.";
+      if(!rows.length){line(list,"No classified suspicious requests in the available records.");return}
+      for(const item of rows){
+        const card=document.createElement("details");card.style.cssText="padding:10px 0;border-top:1px solid currentColor";
+        const head=document.createElement("summary");head.textContent=item.type+" · "+item.host+" · "+item.requests+" recorded · "+new Date(item.last).toLocaleString();card.append(head);
+        line(card,item.target+" · "+item.distinctIps+" distinct IP(s) · "+item.blocked+" blocked · "+item.challenged+" challenged · "+item.originContacted+" reached origin"+(item.originUnknown?" · "+item.originUnknown+" origin outcomes unknown":""));
+        line(card,item.evidence);line(card,item.suggestion);
+        if(item.relatedTechniques?.length)line(card,"Overlapping IPs also probed: "+item.relatedTechniques.join(", ")+". Shared IPs do not prove a single actor.");
+        if(item.samplePaths?.length)line(card,"Recorded paths: "+item.samplePaths.slice(0,3).join(" · "));
+        if(item.originContacted)line(card,"Origin HTTP statuses: "+Object.entries(item.originStatuses||{}).map(([code,count])=>code+" ×"+count).join(", ")+". A response does not prove an exploit succeeded.");
+        const button=document.createElement("button");button.type="button";button.textContent="Explain incident";card.append(button);
+        const explanation=line(card,"");explanation.setAttribute("role","status");
+        button.onclick=async()=>{button.disabled=true;explanation.textContent="Analyzing recorded facts…";
+          try{const response=await fetch("/api/incident-analysis",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({id:item.id})});
+            const answer=await response.json();if(!response.ok)throw Error(answer.error||"HTTP "+response.status);
+            explanation.textContent=answer.text+" ("+answer.source+")";
+          }catch(error){explanation.textContent="Explanation unavailable: "+error.message;button.disabled=false}
+        };
+        list.append(card);
+      }
+    }).catch(error=>{status.textContent="Incident evidence unavailable ("+error.message+"). Existing rules are unaffected."})
+    .finally(()=>clearTimeout(timer));
+})();
+</script>`;
+
 async function dashboard(request, env, ctx) {
   const dashboardIp = resolveGatewayClient(request).ip;
   if (!dashboardIp) return clientIdentityResponse();
@@ -2733,7 +2885,7 @@ async function dashboard(request, env, ctx) {
     analysisIp=canonicalClientIp(typeof body?.ip==="string"?body.ip.trim():null);
     if (!analysisIp || !isPublicLookupIp(analysisIp)) return Response.json({error:"Only a public IP can be analyzed."},{status:400});
   }
-  const expensive = url.pathname === "/api/stats" && request.method === "GET" || url.pathname === "/api/ip-analysis" && request.method === "POST";
+  const expensive = (url.pathname === "/api/stats" || url.pathname === "/api/incidents") && request.method === "GET" || (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis") && request.method === "POST";
   if (expensive) {
     if (!env.RATE || typeof actor.sub !== "string" || !actor.sub || actor.sub.length>128) return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}});
     try {
@@ -2756,6 +2908,20 @@ async function dashboard(request, env, ctx) {
     return Response.json({ host:body.host, resumeAt:next[body.host]??null, state:"saved; edge policy unchanged" }, { headers:{"cache-control":"no-store"} });
   }
   if (url.pathname === "/api/shadow-policy" && request.method === "GET") return Response.json(await shadowPolicySummary(env), { headers:{"cache-control":"no-store"} });
+  if (url.pathname === "/api/incidents" && request.method === "GET") {
+    try { return Response.json(await readAttackIncidents(env),{headers:{"cache-control":"no-store"}}); }
+    catch { return Response.json({error:"Incident evidence unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
+  }
+  if (url.pathname === "/api/incident-analysis" && request.method === "POST") {
+    const bytes=await boundedBody(request,256);
+    if (!bytes) return Response.json({error:"Invalid incident request."},{status:400});
+    let body;try{body=JSON.parse(new TextDecoder().decode(bytes));}catch{return Response.json({error:"Invalid incident request."},{status:400});}
+    if (typeof body?.id!=="string" || !/^inc-[a-z0-9]+-[a-z0-9]+$/.test(body.id) || body.id.length>64) return Response.json({error:"Invalid incident ID."},{status:400});
+    let report;try{report=await readAttackIncidents(env);}catch{return Response.json({error:"Incident evidence unavailable."},{status:503});}
+    const incident=report.incidents?.find(x=>x.id===body.id);
+    if(!incident) return Response.json({error:"Incident expired or is no longer in the latest observations."},{status:404,headers:{"cache-control":"no-store"}});
+    return Response.json(await explainAttackIncident(env,incident),{headers:{"cache-control":"no-store"}});
+  }
   if (url.pathname === "/api/health" && request.method === "GET") {
     const [meta, sync, learning, lastAlert] = await Promise.all(["meta","waf_sync","learn:last","alert:last"].map(k => kvJson(env,k,null)));
     const stale = at => !at || Date.now() - at > 75 * 60000;
@@ -2859,7 +3025,7 @@ async function dashboard(request, env, ctx) {
   if (url.pathname !== "/classic") page = (await loadDashCC(env)) || DASH;
   const healthWidget = "<script>(function dashboardHealthCard(){const panel=document.createElement(\"section\"),h=document.createElement(\"strong\"),status=document.createElement(\"p\");h.textContent=\"Threat Gateway health\";status.setAttribute(\"role\",\"status\");status.textContent=\"Checking feed and sync status…\";panel.append(h,status);panel.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px;font:inherit\";document.body.prepend(panel);const ts=(v)=>v?new Date(v).toLocaleString():\"not reported\";const item=(text)=>{const p=document.createElement(\"div\");p.textContent=text;panel.append(p)};const a=new AbortController(),tid=setTimeout(()=>a.abort(),6000);fetch(\"/api/health\",{credentials:\"same-origin\",signal:a.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json()}).then(d=>{status.textContent=\"Learning is observe-only. Candidate counts aren’t live blocks.\";item(d.feed?\"Threat feeds: \"+d.feed.live+\"/\"+d.feed.total+\" current at last refresh · \"+ts(d.feed.at)+(d.feed.stale?\" (status stale)\":\"\"):\"Threat feeds: status unavailable\");item(d.sync?\"WAF sync: \"+(d.sync.ok?\"last operation reported OK\":\"last operation failed\")+\" · \"+d.sync.items+\" entries · \"+ts(d.sync.at)+(d.sync.stale?\" (status stale)\":\"\")+(d.sync.atCapacity?\" · configured capacity reached\":\"\"):\"WAF sync: status unavailable\");item(d.learning&&d.learning.evidenceAvailable?\"Shadow candidates: \"+d.learning.ips+\" IPs, \"+d.learning.networks+\" networks · \"+ts(d.learning.at)+(d.learning.stale?\" (status stale)\":\"\"):\"Shadow candidates: managed WAF evidence unavailable\")}).catch(()=>{status.textContent=\"Health status unavailable. This does not mean there were zero events.\"}).finally(()=>clearTimeout(tid));})();</script>";
   const end = page.lastIndexOf("</body>");
-  if (end !== -1) page = page.slice(0,end) + healthWidget + "<script>(function controlsPanel(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const h=document.createElement(\"strong\");h.textContent=\"Public app protection controls\";p.append(h);const status=document.createElement(\"p\");status.setAttribute(\"role\",\"status\");status.textContent=\"Checking…\";p.append(status);document.body.prepend(p);const button=(label,n)=>{const b=document.createElement(\"button\");b.type=\"button\";b.textContent=label;b.onclick=async()=>{if(n && !confirm(\"Pause only the custom Worker scanner for the public app for 15 minutes? Cloudflare edge settings are unchanged.\"))return;try{b.disabled=true;const r=await fetch(\"/api/detector-pause\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({host:\"play.scotthome.xyz\",minutes:n})});if(!r.ok)throw Error(\"HTTP \"+r.status);const j=await r.json();status.textContent=j.resumeAt?\"Pause saved through \"+new Date(j.resumeAt).toLocaleTimeString()+\". Cloudflare edge settings are unchanged.\":\"Resume saved. Cloudflare edge settings are unchanged.\";}catch(e){status.textContent=\"Could not save: \"+e.message;}finally{b.disabled=false}};p.append(b);};fetch(\"/api/health\",{credentials:\"same-origin\"}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(j=>{const date=j.publicDetectorPausedUntil;status.textContent=(date?\"Custom scanner pause recorded until \"+new Date(date).toLocaleTimeString()+\".\":\"No custom scan pause recorded.\")+\" Edge list: \"+(j.sync?.state||\"not reported\")+\".\";if(j.lastAlert)status.textContent+=\" Last alert: \"+j.lastAlert.state+\" on \"+j.lastAlert.host+\".\";if(j.canOperate){button(\"Pause custom scanner for 15 min\",15);button(\"Resume scanner\",0);}}).catch(()=>{status.textContent=\"Control status unavailable.\"});})();</script>" + "<script>(function shadowCard(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const line=(v,tag=\"div\")=>{const n=document.createElement(tag);n.textContent=v;p.append(n);return n;};line(\"Shadow policy comparison\",\"strong\");const status=line(\"Loading…\");status.setAttribute(\"role\",\"status\");document.body.append(p);const label={\"public-play\":\"Music app\",\"machine\":\"API / webhook\",\"browser\":\"Browser pages\",\"background\":\"Background requests\",\"asset\":\"Static assets\"};const timer=new AbortController(),job=setTimeout(()=>timer.abort(),6000);fetch(\"/api/shadow-policy\",{credentials:\"same-origin\",signal:timer.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json();}).then(d=>{if(!d.available){status.textContent=\"Data unavailable. The proposed policy is not enforcing.\";return;}const rows=d.rows||[];if(!rows.length){status.textContent=\"No comparable requests recorded yet. No production decisions changed.\";return;}const n=rows.reduce((s,r)=>s+Number(r.n||0),0),diff=rows.filter(r=>r.live!==r.proposed);status.textContent=\"Latest 24 hours · Worker-scored requests only · \"+n.toLocaleString()+\" estimated observations\"+(d.capped?\" · partial\":\"\")+\". Excludes requests stopped at the edge and fast-path traffic.\";const details=document.createElement(\"details\");const summary=document.createElement(\"summary\");summary.textContent=diff.length?\"Show proposal differences\":\"No differences in the observed data\";details.append(summary);for(const r of diff.slice(0,10)){const el=document.createElement(\"div\");el.textContent=(label[r.profile]||r.profile)+\" · \"+r.live+\" → \"+r.proposed+\" · \"+r.reason.replace(/-/g,\" \")+\" · \"+Number(r.n).toLocaleString();details.append(el);}p.append(details);}).catch(()=>{status.textContent=\"Comparison unavailable; no production decisions changed.\"}).finally(()=>clearTimeout(job));})();</script>" + page.slice(end);
+  if (end !== -1) page = page.slice(0,end) + ATTACK_INTELLIGENCE_PANEL + healthWidget + "<script>(function controlsPanel(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const h=document.createElement(\"strong\");h.textContent=\"Public app protection controls\";p.append(h);const status=document.createElement(\"p\");status.setAttribute(\"role\",\"status\");status.textContent=\"Checking…\";p.append(status);document.body.prepend(p);const button=(label,n)=>{const b=document.createElement(\"button\");b.type=\"button\";b.textContent=label;b.onclick=async()=>{if(n && !confirm(\"Pause only the custom Worker scanner for the public app for 15 minutes? Cloudflare edge settings are unchanged.\"))return;try{b.disabled=true;const r=await fetch(\"/api/detector-pause\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({host:\"play.scotthome.xyz\",minutes:n})});if(!r.ok)throw Error(\"HTTP \"+r.status);const j=await r.json();status.textContent=j.resumeAt?\"Pause saved through \"+new Date(j.resumeAt).toLocaleTimeString()+\". Cloudflare edge settings are unchanged.\":\"Resume saved. Cloudflare edge settings are unchanged.\";}catch(e){status.textContent=\"Could not save: \"+e.message;}finally{b.disabled=false}};p.append(b);};fetch(\"/api/health\",{credentials:\"same-origin\"}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(j=>{const date=j.publicDetectorPausedUntil;status.textContent=(date?\"Custom scanner pause recorded until \"+new Date(date).toLocaleTimeString()+\".\":\"No custom scan pause recorded.\")+\" Edge list: \"+(j.sync?.state||\"not reported\")+\".\";if(j.lastAlert)status.textContent+=\" Last alert: \"+j.lastAlert.state+\" on \"+j.lastAlert.host+\".\";if(j.canOperate){button(\"Pause custom scanner for 15 min\",15);button(\"Resume scanner\",0);}}).catch(()=>{status.textContent=\"Control status unavailable.\"});})();</script>" + "<script>(function shadowCard(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const line=(v,tag=\"div\")=>{const n=document.createElement(tag);n.textContent=v;p.append(n);return n;};line(\"Shadow policy comparison\",\"strong\");const status=line(\"Loading…\");status.setAttribute(\"role\",\"status\");document.body.append(p);const label={\"public-play\":\"Music app\",\"machine\":\"API / webhook\",\"browser\":\"Browser pages\",\"background\":\"Background requests\",\"asset\":\"Static assets\"};const timer=new AbortController(),job=setTimeout(()=>timer.abort(),6000);fetch(\"/api/shadow-policy\",{credentials:\"same-origin\",signal:timer.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json();}).then(d=>{if(!d.available){status.textContent=\"Data unavailable. The proposed policy is not enforcing.\";return;}const rows=d.rows||[];if(!rows.length){status.textContent=\"No comparable requests recorded yet. No production decisions changed.\";return;}const n=rows.reduce((s,r)=>s+Number(r.n||0),0),diff=rows.filter(r=>r.live!==r.proposed);status.textContent=\"Latest 24 hours · Worker-scored requests only · \"+n.toLocaleString()+\" estimated observations\"+(d.capped?\" · partial\":\"\")+\". Excludes requests stopped at the edge and fast-path traffic.\";const details=document.createElement(\"details\");const summary=document.createElement(\"summary\");summary.textContent=diff.length?\"Show proposal differences\":\"No differences in the observed data\";details.append(summary);for(const r of diff.slice(0,10)){const el=document.createElement(\"div\");el.textContent=(label[r.profile]||r.profile)+\" · \"+r.live+\" → \"+r.proposed+\" · \"+r.reason.replace(/-/g,\" \")+\" · \"+Number(r.n).toLocaleString();details.append(el);}p.append(details);}).catch(()=>{status.textContent=\"Comparison unavailable; no production decisions changed.\"}).finally(()=>clearTimeout(job));})();</script>" + page.slice(end);
   return new Response(page, { headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
 }
 
@@ -3290,7 +3456,7 @@ const gateway = {
   },
 };
 export default gateway;
-export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short };
+export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }
@@ -3339,8 +3505,8 @@ export class RateLimiter extends DurableObject {
     });
   }
   async reserveDashboard(actor, route) {
-    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis"].includes(route)) return false;
-    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"?6:3;
+    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/incidents","/api/incident-analysis"].includes(route)) return false;
+    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"||route==="/api/incidents"?6:3;
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("dashboard-cost"), state=old?.window===window?old:{window,total:0,users:{}};
       const key=actor+":"+route, mine=Number(state.users[key]||0);

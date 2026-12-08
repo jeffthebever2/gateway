@@ -305,7 +305,7 @@ try {
       assert.equal(response.status,200);assert.equal((await response.json()).ip,canonical);
       assert.ok(f.kvReads.includes('ipintel:v3:'+canonical));
       const eventQueries=f.d1Reads.filter(r=>r.sql.includes('FROM events WHERE ip=?'));
-      assert.equal(eventQueries.length,2);assert.ok(eventQueries.every(r=>r.params[0]===canonical));
+      assert.equal(eventQueries.length,3);assert.ok(eventQueries.every(r=>r.params[0]===canonical));
       assert.equal(f.unexpected.length,0);
     }
   });
