@@ -82,6 +82,9 @@ nothing deploys without a click.
 
 ## Monitoring
 
+- The Access-protected dashboard includes **Attack intelligence · observe only**. It groups the latest 24 hours of Worker-recorded suspicious requests by host and technique, with 30 minutes of quiet separating episodes. Each card shows observed paths, distinct IPs, local blocks/challenges, known origin contact and unknown outcomes. An operator can request an on-demand Workers AI explanation built from bounded incident facts; the fallback is deterministic. `/api/incidents` and `/api/incident-analysis` have the same durable dashboard quota as other costly endpoints.
+- Attack intelligence does not change scores, route policy, WAF lists, automatic blocks or attack mode. Its latest 3,000 matching records and 40 latest groups are bounded; the dashboard labels partial coverage. Cloudflare edge events stopped before the Worker and sampled routine traffic are outside this incident view. An origin response, including HTTP 200, is not proof of a successful exploit or a vulnerable route. A trained neural model is deferred until reviewed labels and reliable evaluation data exist.
+
 - Every 30 minutes the Worker writes a heartbeat (`health:cron` in KV) with the gateway error count and a 24-hour
   accuracy summary, and texts you if 5 or more handler errors occurred in 30 minutes. Failed checks return local
   errors; this counter no longer means traffic was passed through.

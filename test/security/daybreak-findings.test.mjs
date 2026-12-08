@@ -14,7 +14,7 @@ const source=original.replace('import { DurableObject } from "cloudflare:workers
 const output=join(dir,'worker.mjs');
 await writeFile(output,source);
 const worker=await import(pathToFileURL(output).href);
-const store=(initial={})=>{const data=new Map(Object.entries(initial)), writes=[];return {data,writes,async get(key){return data.get(key)??null;},async put(key,value){writes.push([key,value]);data.set(key,value);}};};
+const store=(initial={})=>{const data=new Map(Object.entries(initial)), writes=[];return {data,writes,async get(key,type){const value=data.get(key)??null;return type==='json'&&typeof value==='string'?JSON.parse(value):value;},async put(key,value){writes.push([key,value]);data.set(key,value);}};};
 
 test('large or abruptly expanding feed cannot be promoted',()=>{
   const range=n=>({v4:Uint32Array.from([0x08080800,0x08080800+n-1]),v6:[]});
@@ -40,7 +40,7 @@ test('legacy one-IP /24 cannot block a neighbor',async()=>{
   assert(kv.writes.some(([key])=>key==='auto:8.8.8.8'));
   assert(!kv.writes.some(([key])=>key.startsWith('autonet:')));
 });
-test('only repeated unlisted web probes reach the abuse report API',async()=>{
+test('only repeated corroborated web probes reach the abuse report API',async()=>{
   const calls=[],previous=globalThis.fetch,kv=store({'rep:8.8.8.8':{none:1}});
   globalThis.fetch=async(url,opts)=>{calls.push({url,opts});return Response.json({data:{ipAddress:'8.8.8.8'}});};
   const prior=[{ip:'8.8.8.8',host:'audit.example',path:'GET /.git/config',ts:Date.now()-30000,action:'block',status:403,suspicious:1,verified_bot:0,verified_bot_category:'',reasons:'threat:probe path +45'}];
@@ -48,13 +48,15 @@ test('only repeated unlisted web probes reach the abuse report API',async()=>{
   const env={ABUSEIPDB_REPORT_ENABLED:'true',ABUSEIPDB_KEY:'offline-key',INTEL:kv,DB:db,RATE:{idFromName:x=>x,get:()=>({reserveExternal:async()=>true})}};
   const req=verified=>{const r=new Request('https://audit.example/.env');Object.defineProperty(r,'cf',{value:{botManagement:{verifiedBot:verified}}});return r;};
   const evidence=worker.requestEvidence(new URL('https://audit.example/.env'),'GET'),behavior={distinctProbes:3},score={confidence:90,threatScore:75};
-  const index={available:true,v4:new Uint32Array(0),v6:{}};
   try {
-    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,behavior,score,req(false),null);
     assert.equal(calls.length,1);
     prior[0].verified_bot=1;
-    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    const acceptedReport=kv.data.get('abuse-report:8.8.8.8');
+    kv.data.delete('abuse-report:8.8.8.8');
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,behavior,score,req(false),null);
     assert.equal(calls.length,1,'A verified-bot stored event cannot supply probe evidence');
+    kv.data.set('abuse-report:8.8.8.8',acceptedReport);
     prior[0].verified_bot=0;
     assert.equal(calls[0].url,'https://api.abuseipdb.com/api/v2/report');
     assert.equal(calls[0].opts.body.get('categories'),'21');
@@ -62,19 +64,20 @@ test('only repeated unlisted web probes reach the abuse report API',async()=>{
     assert.match(calls[0].opts.body.get('comment'),/2 distinct blocked.*audit\.example.*HTTPS \(port 443\).*GET request matched a web application probe path and was blocked with HTTP 403/);
     assert(!calls[0].opts.body.toString().includes('.env'));
     assert.equal(JSON.parse(kv.data.get('abuse-report:8.8.8.8')).state,'reported');
-    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,{distinctProbes:1},score,req(false),null);
-    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(true),'verified');
-    await worker.reportConfirmedScanner(env,'8.8.8.8',{available:false},evidence,behavior,score,req(false),null);
-    await worker.reportConfirmedScanner(env,'8.8.8.8',{available:true,v4:Uint32Array.from([0x08080808,0x08080808,1]),v6:{}},evidence,behavior,score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,{distinctProbes:1},score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,behavior,score,req(true),'verified');
+    await worker.reportConfirmedScanner(env,'8.8.8.8',{...evidence,suspicious:false},behavior,score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,behavior,{...score,confidence:20},req(false),null);
     kv.data.set('rep:8.8.8.8',{score:30,reports:1});
-    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,behavior,score,req(false),null);
     assert.equal(calls.length,1);
     kv.data.set('rep:8.8.8.8',{none:1});
+    kv.data.delete('abuse-report:8.8.8.8');
     globalThis.fetch=async()=>Response.json({data:{ipAddress:'8.8.4.4'}});
-    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
-    assert.equal(JSON.parse(kv.data.get('abuse-report:8.8.8.8')).state,'failed','A mismatched API response is not proof of a filed report');
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,behavior,score,req(false),null);
+    assert.equal(JSON.parse(kv.data.get('abuse-report:8.8.8.8')).state,'unconfirmed','A mismatched API response is not proof of a filed report');
     prior[0].ip='8.8.8.9'; // A neighboring IP must never supply the second probe.
-    await worker.reportConfirmedScanner(env,'8.8.8.8',index,evidence,behavior,score,req(false),null);
+    await worker.reportConfirmedScanner(env,'8.8.8.8',evidence,behavior,score,req(false),null);
     assert.equal(calls.length,1);
   } finally {globalThis.fetch=previous;}
 });
@@ -101,17 +104,19 @@ test('IPv6 neighbors cannot supply each other’s report evidence',async()=>{
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async()=>{submissions++;return Response.json({data:{ipAddress:ip}});};
   try {
-    await worker.reportConfirmedScanner(env,ip,{available:true,v4:new Uint32Array(0),v6:{}},evidence,{distinctProbes:3},{confidence:90,threatScore:75},request,null);
+    await worker.reportConfirmedScanner(env,ip,evidence,{distinctProbes:3},{confidence:90,threatScore:75},request,null);
     assert.equal(submissions,0);
     observedIp=ip;
-    await worker.reportConfirmedScanner(env,ip,{available:true,v4:new Uint32Array(0),v6:{}},evidence,{distinctProbes:3},{confidence:90,threatScore:75},request,null);
+    await worker.reportConfirmedScanner(env,ip,evidence,{distinctProbes:3},{confidence:90,threatScore:75},request,null);
     assert.equal(submissions,1);
   } finally {globalThis.fetch=originalFetch;}
 });
 test('costly dashboard route fails closed without quota storage',async()=>{
-  const req=new Request('https://dashboard.example/api/stats',{headers:{'cf-connecting-ip':'8.8.8.8'}});
-  Object.defineProperty(req,'cf',{value:{colo:'IAD',asn:64500,httpProtocol:'HTTP/2'}});
-  assert.equal((await worker.dashboard(req,{OPERATOR_EMAIL:'operator@example.invalid',INTEL:store()},{waitUntil(){}})).status,503);
+  for(const route of ['/api/stats','/api/incidents']) {
+    const req=new Request('https://dashboard.example'+route,{headers:{'cf-connecting-ip':'8.8.8.8'}});
+    Object.defineProperty(req,'cf',{value:{colo:'IAD',asn:64500,httpProtocol:'HTTP/2'}});
+    assert.equal((await worker.dashboard(req,{OPERATOR_EMAIL:'operator@example.invalid',INTEL:store()},{waitUntil(){}})).status,503);
+  }
 });
 test('IP overlay includes source provenance and report state',async()=>{
   const html=await Promise.all([0,1,2].map(i=>readFile(new URL('./fixtures/daship-'+i+'.html',import.meta.url),'utf8')));
