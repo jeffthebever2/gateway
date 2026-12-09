@@ -1949,7 +1949,6 @@ const STORED_PROVIDERS = Object.freeze([
   { name:"openrouter", label:"OpenRouter", endpoint:"v1/chat/completions", model:"openrouter/free", limit:40 },
   { name:"groq", label:"Groq", endpoint:"chat/completions", model:"openai/gpt-oss-120b", limit:200, extra:{ reasoning_effort:"low" } },
   { name:"google-ai-studio", label:"Google", endpoint:"v1beta/openai/chat/completions", model:"gemini-3.6-flash", limit:20 },
-  { name:"mistral", label:"Mistral", endpoint:"v1/chat/completions", model:"mistral-small-latest", limit:50 },
 ]);
 async function askStoredProvider(env, p, messages) {
   let timer;
@@ -2514,7 +2513,7 @@ function intelligencePanel() {
     else for (const [key, label] of [["critical","Serious attacks"],["emerging","New activity"],["dashboard","Dashboard explanations"],["reserve","Saved for emergencies"]])
       bar(budget, label, num(u.used[key]) + " / " + num(d.ai.budget[key]), 100 * u.used[key] / d.ai.budget[key], "var(--cy)");
     const providers = actions(ai.p); providers.style.marginTop = "14px";
-    for (const [name, label, set] of [["openrouter","OpenRouter"],["groq","Groq"],["google-ai-studio","Google"],["mistral","Mistral"],["workers-ai","Workers AI"]]) {
+    for (const [name, label, set] of [["openrouter","OpenRouter"],["groq","Groq"],["google-ai-studio","Google"],["workers-ai","Workers AI"]]) {
       const health = u && u.providers[name];
       const state = !health || health.lastOk === null ? ["c"," not used today"] : health.lastOk ? ["a"," working"] : ["b"," failing"];
       pill(providers, state[0], label + state[1]);
