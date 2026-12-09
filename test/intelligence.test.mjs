@@ -38,6 +38,9 @@ function limiter() {
   const gate = Object.assign(Object.create(RateLimiter.prototype), { ctx:{ storage } });
   return { gate, RATE:{ idFromName: (n) => n, get: () => gate } };
 }
+function jevRuleReviewEnv(env, RATE) {
+  return { ...env, RATE, AI:{ run: async (model) => model === 'typesafe/jev' ? { answers:{ malicious:{ noul:0.95 }, safe:{ noul:0.98 } } } : { response:'' } } };
+}
 const hour = (extra) => ({ requests:100, suspicious:2, sources:10, paths:8, origin_4xx:1, origin_5xx:0, exploit:0, anomalous:0, ...extra });
 
 test('baseline learns first, then flags a spike and ignores earlier anomalies', () => {
@@ -122,13 +125,13 @@ test('settings default to safe values', () => {
 });
 
 test('policy lifecycle: propose, shadow, activate, enforce scope, roll back, kill switch', async () => {
-  const { env, add, one } = d1();
+  const { env:base, add, one } = d1(); const { RATE } = limiter(), env = jevRuleReviewEnv(base, RATE);
   for (let i = 0; i < 30; i++) add(now - 2 * HOUR + i, '45.83.64.10', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
   await updateThreatMemory(env, now);
   assert.deepEqual((await runIntelligence(env, now)).failed, []);
   assert.equal(one('SELECT COUNT(*) AS n FROM it_policies').n, 0, 'nothing is proposed while mode is off');
   await intelligenceAction(env, { op:'settings', settings:{ adaptiveMode:'enforce' } }, now);
-  await runIntelligence(env, now);
+  const firstRun = await runIntelligence(env, now); assert.deepEqual(firstRun.failed, []);
   const policy = one("SELECT * FROM it_policies WHERE kind='ip' AND state='shadow'");
   assert.ok(policy, 'replayed proposal starts in shadow');
   assert.deepEqual(await env.INTEL.get('intel:policies', 'json') ?? [], [], 'shadow does not enforce');
@@ -156,13 +159,24 @@ test('policy lifecycle: propose, shadow, activate, enforce scope, roll back, kil
 });
 
 test('replay rejects a source that also has legitimate traffic', async () => {
-  const { env, add, one } = d1();
+  const { env:base, add, one } = d1(); const { RATE } = limiter(), env = jevRuleReviewEnv(base, RATE);
   add(now - 3 * HOUR, '45.83.64.20', 'GET /', { action:'allow', suspicious:0, status:200, origin_contacted:1, reasons:'' });
   for (let i = 0; i < 30; i++) add(now - 2 * HOUR + i, '45.83.64.20', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
   await updateThreatMemory(env, now);
   await intelligenceAction(env, { op:'settings', settings:{ adaptiveMode:'shadow' } }, now);
-  await runIntelligence(env, now);
+  const reviewRun = await runIntelligence(env, now); assert.deepEqual(reviewRun.failed, []);
   assert.equal(one("SELECT state FROM it_policies WHERE kind='ip'").state, 'rejected');
+});
+
+test('Jeff AI review is mandatory and can only veto a proposed enforcement rule', async () => {
+  const { env, add, one } = d1();
+  for (let i = 0; i < 30; i++) add(now - HOUR + i, '45.83.64.55', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
+  await updateThreatMemory(env, now);
+  await intelligenceAction(env, { op:'settings', settings:{ adaptiveMode:'enforce' } }, now);
+  await runIntelligence(env, now);
+  const p = one("SELECT state,ai_review,ai_review_detail FROM it_policies WHERE kind='ip'"); assert.ok(p);
+  assert.deepEqual([p.state, p.ai_review], ['rejected', 'unavailable']);
+  assert.match(p.ai_review_detail, /not approved/);
 });
 
 test('model trains only with enough labels of both kinds and is judged on held-out data', () => {
