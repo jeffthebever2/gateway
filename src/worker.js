@@ -1763,6 +1763,9 @@ async function readThreatMemory(env, now = Date.now()) {
 // Everything here runs on the schedule, outside the request path, except matchAdaptivePolicy.
 // Existing rules never depend on it. Enforcement is off until the operator turns it on.
 const IT_HOUR = 3600e3, IT_DAY = 86400e3;
+// Adaptive enforcement is deliberately conservative. AI may veto a candidate, but never bypasses
+// replay/shadow testing or operator activation. This is a protective system: no retaliation,
+// attribution, surveillance expansion, or action beyond the narrow temporary rule being reviewed.
 const IT_DEFAULTS = Object.freeze({ adaptiveMode:"off", autoActivate:false, aiEnabled:true, alerts:false, killSwitch:false, technologies:[] });
 const IT_SETTINGS_KEY = "intel:settings", IT_POLICY_KEY = "intel:policies";
 const itParse = (text, fallback) => { try { return JSON.parse(text) ?? fallback; } catch { return fallback; } };
@@ -1773,7 +1776,8 @@ function normalizeSettings(input) {
   const s = { ...IT_DEFAULTS, ...(input && typeof input === "object" ? input : {}) };
   return {
     adaptiveMode:["off","shadow","enforce"].includes(s.adaptiveMode) ? s.adaptiveMode : "off",
-    autoActivate:s.autoActivate === true, aiEnabled:s.aiEnabled !== false, alerts:s.alerts === true, killSwitch:s.killSwitch === true,
+    // No setting can make an adaptive rule self-activate.
+    autoActivate:false, aiEnabled:s.aiEnabled !== false, alerts:s.alerts === true, killSwitch:s.killSwitch === true,
     technologies:(Array.isArray(s.technologies) ? s.technologies : []).map(t => String(t).trim().toLowerCase()).filter(t => /^[a-z0-9 ._-]{3,40}$/.test(t)).slice(0, 20),
   };
 }
@@ -2168,6 +2172,37 @@ async function replayPolicy(env, p, since) {
     since, p.host, p.value, since);
   return { matched:Number(row?.matched) || 0, legit:Number(row?.legit) || 0 };
 }
+// Jeff AI is a required independent safety check for every proposed live rule. The input is
+// deliberately aggregate and redacted: it can reject unsafe ideas, not invent new targets.
+async function reviewPolicyWithJeffAI(env, policy, replay, investigation) {
+  const gate = env.RATE?.get(env.RATE.idFromName("inference-budget"));
+  if (!env.AI?.run || !gate || !await gate.reserveProvider("jev-rule-review", 150).catch(() => false))
+    return { approved:false, status:"unavailable", detail:"Jeff AI review unavailable; rule was not approved" };
+  let timer;
+  try {
+    const facts = redactForInference(JSON.stringify({
+      host:policy.host, targetType:policy.kind, action:policy.action, historicalMatches:replay.matched,
+      legitimateMatches:replay.legit, campaignRisk:Number(investigation?.risk) || 0,
+      campaignConfidence:Number(investigation?.confidence) || 0, techniques:itParse(investigation?.facts, {}).techniques || []
+    }));
+    const call = env.AI.run("typesafe/jev", {
+      state:{ facts },
+      questions:{
+        malicious:{ type:"noul", instructions:"Does this aggregate evidence support treating this narrow web-security rule as malicious activity rather than normal visitors?", criteria:{ true:"Repeated security probes with no normal-visitor evidence", false:"Normal, ambiguous, or insufficient evidence" } },
+        safe:{ type:"noul", instructions:"Is this exact temporary rule narrow, proportionate, and safe to use only after replay and shadow testing? Reject broad, retaliatory, privacy-invasive, or uncertain rules.", criteria:{ true:"Narrow temporary protection with no legitimate matches", false:"Broad, harmful, privacy-invasive, or uncertain action" } }
+      }
+    }, { gateway:{ id:AI_GATEWAY_ID } });
+    const result = await Promise.race([call, new Promise((_, reject) => { timer=setTimeout(() => reject(new Error("timeout")), 8000); })]);
+    const answers=result?.answers || result?.result?.answers;
+    const value=(name) => { const n=Number(answers?.[name]?.noul); return Number.isFinite(n) ? Math.max(0, Math.min(1,n)) : null; };
+    const malicious=value("malicious"), safe=value("safe");
+    if (malicious === null || safe === null) return { approved:false, status:"unavailable", detail:"Jeff AI returned an incomplete review; rule was not approved" };
+    const approved=malicious >= .80 && safe >= .90 && replay.legit === 0 && replay.matched >= 5;
+    return { approved, status:approved ? "approved" : "rejected", detail:"Jeff AI: malicious " + Math.round(malicious*100) + "%, safe " + Math.round(safe*100) + "%" };
+  } catch {
+    return { approved:false, status:"unavailable", detail:"Jeff AI review failed; rule was not approved" };
+  } finally { clearTimeout(timer); }
+}
 async function proposePolicies(env, investigations, now) {
   const candidates = investigations.filter(i => i.risk >= 50 && i.confidence >= 40).slice(0, 5);
   let replays = 0; // Each replay scans the event log, so one run does a bounded amount.
@@ -2187,10 +2222,12 @@ async function proposePolicies(env, investigations, now) {
       replays++;
       const result = await replayPolicy(env, { host, kind:e.kind, value:e.value }, now - 7 * IT_DAY);
       if (!result.matched) continue;
-      const passed = result.legit === 0 && result.matched >= 5;
-      await env.DB.prepare("INSERT OR REPLACE INTO it_policies (id,campaign_id,host,kind,value,action,state,created,changed,checked,expires,matched,legit,shadow_hits,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)")
+      const replayPassed = result.legit === 0 && result.matched >= 5;
+      const review = replayPassed ? await reviewPolicyWithJeffAI(env, { host, kind:e.kind, value:e.value, action }, result, inv) : { approved:false, status:"not-needed", detail:"Replay did not qualify for review" };
+      const passed = replayPassed && review.approved;
+      await env.DB.prepare("INSERT OR REPLACE INTO it_policies (id,campaign_id,host,kind,value,action,state,created,changed,checked,expires,matched,legit,shadow_hits,reason,ai_review,ai_reviewed_at,ai_review_detail) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)")
         .bind(id, inv.id, host, e.kind, e.value, action, passed ? "shadow" : "rejected", now, now, now, passed ? now + IT_DAY : 0, result.matched, result.legit,
-          passed ? "historical replay found no legitimate traffic" : result.legit ? "replay matched sources with legitimate traffic" : "too little history").run();
+          passed ? "replay and Jeff AI review passed" : result.legit ? "replay matched sources with legitimate traffic" : !replayPassed ? "too little history" : "Jeff AI did not approve rule", review.status, replayPassed ? now : 0, review.detail).run();
     }
   }
 }
@@ -2213,8 +2250,7 @@ async function managePolicies(env, settings, now) {
     const history = await replayPolicy(env, p, now - IT_DAY);
     if (history.legit) { await setPolicyState(env, p.id, p.state === "active" ? "rolled_back" : "rejected", "legitimate traffic matched", 0, now); continue; }
     await env.DB.prepare("UPDATE it_policies SET shadow_hits=shadow_hits+?, checked=? WHERE id=?").bind(fresh.matched, now, p.id).run();
-    if (p.state === "shadow" && settings.adaptiveMode === "enforce" && settings.autoActivate && !settings.killSwitch && now - p.created >= IT_HOUR && p.shadow_hits + fresh.matched >= 3)
-      await setPolicyState(env, p.id, "active", "passed replay and shadow testing", now + IT_TTL[p.action], now);
+    // Rules never auto-activate. Jeff AI is a required reviewer, not an autonomous enforcer.
   }
   await env.DB.prepare("DELETE FROM it_policies WHERE state NOT IN ('shadow','active') AND changed < ?").bind(now - 30 * IT_DAY).run();
   await publishPolicies(env, settings, now);
@@ -2354,7 +2390,7 @@ async function readIntelligence(env, now = Date.now()) {
     itAll(env, "SELECT i.campaign_id AS id,i.objective,i.risk,i.confidence,i.summary,i.source,i.updated,i.facts,c.first_seen,c.last_seen,l.verdict FROM it_investigations i JOIN tm_campaigns c ON c.id=i.campaign_id LEFT JOIN it_labels l ON l.campaign_id=i.campaign_id ORDER BY i.risk DESC,c.last_seen DESC LIMIT 20"),
     itAll(env, "SELECT kind,host,first_seen,last_seen,detail FROM it_findings ORDER BY last_seen DESC LIMIT 20"),
     itAll(env, "SELECT h.*, (SELECT COUNT(*) FROM it_hourly x WHERE x.host=h.host AND x.anomalous=0) AS clean_hours FROM it_hourly h WHERE h.hour=(SELECT MAX(hour) FROM it_hourly y WHERE y.host=h.host) ORDER BY h.host LIMIT 40"),
-    itAll(env, "SELECT id,host,kind,value,action,state,expires,matched,legit,shadow_hits,reason FROM it_policies ORDER BY changed DESC LIMIT 30"),
+    itAll(env, "SELECT id,host,kind,value,action,state,expires,matched,legit,shadow_hits,reason,ai_review,ai_reviewed_at,ai_review_detail FROM it_policies ORDER BY changed DESC LIMIT 30"),
     itAll(env, "SELECT cve,tech,name,added,ransomware,epss FROM it_vulns ORDER BY COALESCE(epss,0) DESC LIMIT 15"),
     itAll(env, "SELECT host,COUNT(DISTINCT path) AS paths,SUM(hits) AS hits FROM it_endpoints GROUP BY host"),
     itAll(env, "SELECT verdict,features,mitigated,reached_origin,created FROM it_labels LIMIT 2000"),
@@ -2372,7 +2408,7 @@ async function readIntelligence(env, now = Date.now()) {
   const textsReady = !!(env.SENDBLUE_API_KEY_ID && env.SENDBLUE_API_SECRET && env.SENDBLUE_ALERT_TO);
   const readiness = [
     { name:"Mode", state:settings.adaptiveMode === "off" ? "wait" : "ok", detail:settings.adaptiveMode === "shadow" ? "Practice: it proposes and tests blocks but stops nothing." : settings.adaptiveMode === "enforce" ? "On: approved blocks are live." : "Off: nothing is proposed." },
-    { name:"Going live", state:"ok", detail:settings.autoActivate ? "It may start tested blocks by itself." : "Nothing goes live without your OK." },
+    { name:"Rule approval", state:"ok", detail:"Every rule needs replay, shadow testing, Jeff AI approval, and your activation." },
     { name:"Texts", state:settings.alerts && !textsReady ? "bad" : settings.alerts ? "ok" : "wait", detail:settings.alerts ? (textsReady ? "You get a text for serious attack groups, once a day each." : "Texts are on but the text service is not set up.") : "Texts are off." },
     { name:"AI helpers", state:!env.AI?.gateway ? "bad" : seen.length ? "ok" : "wait", detail:seen.length ? "Answered today: " + seen.join(", ") : "None has answered yet today. Use Test all keys in Technical details." },
     { name:"Catching up", state:backlog === null ? "wait" : backlog < 200 ? "ok" : "wait", detail:backlog === null ? "Unknown." : backlog < 200 ? "Reading records as they arrive." : backlog.toLocaleString("en-US") + " older records still to read." },
@@ -2404,10 +2440,10 @@ async function intelligenceAction(env, body, now = Date.now()) {
     if (!p) return null;
     const settings = await readSettings(env);
     if (body.decision === "activate") {
-      if (p.state !== "shadow") return { error:"Only a policy that passed replay and is in shadow can be activated." };
+      if (p.state !== "shadow" || p.ai_review !== "approved") return { error:"Only a policy that passed replay, Jeff AI review, and shadow testing can be activated." };
       if (settings.adaptiveMode !== "enforce" || settings.killSwitch) return { error:"Turn enforcement on first." };
       if ((await replayPolicy(env, p, now - 7 * IT_DAY)).legit) return { error:"Replay now matches legitimate traffic." };
-      await setPolicyState(env, p.id, "active", "activated by operator", now + IT_TTL[p.action], now);
+      await setPolicyState(env, p.id, "active", "activated by operator after Jeff AI review", now + IT_TTL[p.action], now);
     } else if (body.decision === "stop") await setPolicyState(env, p.id, p.state === "active" ? "rolled_back" : "rejected", "stopped by operator", 0, now);
     else return null;
     await publishPolicies(env, settings, now);
@@ -2451,7 +2487,7 @@ function intelligencePanel() {
   const level = (n) => n >= 70 ? "high" : n >= 40 ? "medium" : n > 0 ? "low" : "none";
   const goals = { "credential or secret theft":"Stealing passwords or secret files", "account access":"Breaking into accounts", "finding exploitable software":"Finding software with weak spots", "reconnaissance":"Looking around" };
   const tried = { "secret-file probe":"looked for secret files", "login probing":"tried login pages", "software probing":"looked for known software", "traversal attempt":"tried to reach private files", "possible exploit":"sent a possible attack", "path scanning":"tried many addresses on the site", "trap interaction":"fell into a trap", "unusual method":"used an odd request type" };
-  const reasons = { "historical replay found no legitimate traffic":"passed testing", "replay matched sources with legitimate traffic":"would have hit normal visitors", "too little history":"not enough history to test", "legitimate traffic matched":"hit a normal visitor", "passed replay and shadow testing":"passed testing and practice", "activated by operator":"turned on by you", "stopped by operator":"removed by you", "time limit reached":"time ran out" };
+  const reasons = { "historical replay found no legitimate traffic":"passed testing", "replay and Jeff AI review passed":"passed replay and Jeff AI review", "replay matched sources with legitimate traffic":"would have hit normal visitors", "too little history":"not enough history to test", "Jeff AI did not approve rule":"Jeff AI did not approve it", "legitimate traffic matched":"hit a normal visitor", "passed replay and shadow testing":"passed testing and practice", "activated by operator":"turned on by you", "activated by operator after Jeff AI review":"turned on by you after Jeff AI review", "stopped by operator":"removed by you", "time limit reached":"time ran out" };
   const describe = (f) => { const d = f.detail;
     if (f.kind === "distributed") return d.sources + " addresses all tried " + d.path;
     if (f.kind === "low-and-slow") return d.ip + " made " + d.requests + " tries spread over " + d.activeHours + " hours";
@@ -2478,7 +2514,6 @@ function intelligencePanel() {
       b.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); b.click(); } };
     }
     const toggle = (key, label, again) => button(bars, label + ": " + (s[key] ? "on" : "off"), { op:"settings", settings:{ [key]:!s[key] } }, s[key] ? null : again);
-    toggle("autoActivate", "Act without asking me", "Click again to allow");
     toggle("aiEnabled", "AI explanations");
     toggle("alerts", "Text me about big attacks");
     button(bars, s.killSwitch ? "Turn protection back on" : "Emergency stop", { op:"settings", settings:{ killSwitch:!s.killSwitch } }, null, s.killSwitch ? "" : "pri").style.marginLeft = "auto";
@@ -2511,7 +2546,7 @@ function intelligencePanel() {
     for (const p of d.policies) {
       const row = el(list, "div", "lrn"), what = el(row, "span", null, (p.action === "block" ? "Block " : "Slow down ") + (p.kind === "ip" ? "address " : "visits to "), "min-width:0;overflow-wrap:anywhere");
       el(what, "span", "ip", p.value); pill(row, (states[p.state] || ["a"])[0], (states[p.state] || [0, p.state])[1]);
-      el(row, "div", "d", p.host + " · " + (reasons[p.reason] || p.reason) + " · " + num(p.matched) + " past hits, " + num(p.legit) + " normal" + (p.expires ? " · ends " + when(p.expires) : ""));
+      el(row, "div", "d", p.host + " · " + (reasons[p.reason] || p.reason) + " · " + num(p.matched) + " past hits, " + num(p.legit) + " normal" + (p.ai_review_detail ? " · " + p.ai_review_detail : "") + (p.expires ? " · ends " + when(p.expires) : ""));
       if (p.state === "shadow" || p.state === "active") {
         const a = actions(row); a.style.cssText += ";grid-column:1/-1;margin-top:6px";
         if (p.state === "shadow") button(a, "Turn on", { op:"policy", id:p.id, decision:"activate" }, "Click again: affects real visitors");
@@ -4769,7 +4804,7 @@ export class RateLimiter extends DurableObject {
   async reserveProvider(name, limit) { return this.updateProvider(name, p => p.calls < limit && ++p.calls > 0); }
   async recordProvider(name, ok) { return this.updateProvider(name, p => { p.lastOk=ok===true; p.at=Date.now(); if (!ok) p.failures++; return true; }); }
   async updateProvider(name, change) {
-    if (name !== "workers-ai" && name !== "jev" && !STORED_PROVIDERS.some((p) => p.name === name)) return false;
+    if (name !== "workers-ai" && name !== "jev" && name !== "jev-rule-review" && !STORED_PROVIDERS.some((p) => p.name === name)) return false;
     const day=new Date().toISOString().slice(0,10);
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("inference-v1"), state=old?.day===day?old:{day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};
