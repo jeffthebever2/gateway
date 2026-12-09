@@ -667,7 +667,7 @@ function requestEvidence(url, method) {
     pathKey: rawPath.toLowerCase().replace(/\/{2,}/g, "/").slice(0, 200), suspicious: true,
   };
   const paths = inspectionVariants(rawPath).map((path) => path.replace(/\\/g, "/").replace(/\/{2,}/g, "/"));
-  const probe = paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
+  const probe = !(method === "POST" && rawPath === "/api/auth/callback/credentials") && paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
   const suspiciousText = [...paths, ...inspectionVariants(rawQuery)].some((value) => EXPLOIT_RE.test(value) || EXPLOIT_RE2.test(value));
   return {
     probe, suspiciousText, abnormalMethod, urlTooLong: false,
@@ -4497,7 +4497,7 @@ const gateway = {
       if (seen && nowE - seen < 60000) {
         const ov = overrideForRequest;
         if (!(ov && ov.action === "allow")) {
-          recordGatewayControlEvent(request, env, ctx, "block", 403, "existing temporary security block", { coverage_code: inspection.coverage });
+          recordGatewayControlEvent(request, env, ctx, "block", 403, "existing temporary security block", { coverage_code: inspection.coverage, suspicious: evidenceForRequest.suspicious ? 1 : 0 });
           return new Response("Forbidden", { status: 403, headers: { "cache-control": "no-store" } });
         }
       } else { if (earlySeen.size > 5000) earlySeen.clear(); earlySeen.set(ip, nowE); }
