@@ -1541,6 +1541,194 @@ async function explainAttackIncident(env, incident) {
   return { text:fallback, source:"recorded signals" };
 }
 
+/* ---------- Persistent threat memory ---------- */
+// Observe-only. Remembers campaigns after the 7-day event log is gone. Nothing here feeds
+// scoring, WAF sync, auto-blocking or attack mode.
+const TM_BATCH = 1000;
+const TM_DAY = 86400e3;
+const TM_EPISODE_GAP = 30 * 60000;
+const TM_HALF_LIFE = 7 * TM_DAY;
+const TM_CAMPAIGN_TTL = 90 * TM_DAY;
+const TM_MAX_CAMPAIGNS = 2000;
+const TM_MAX_NEW_PER_RUN = 500;
+// How long each kind of evidence can still link new traffic. Addresses get reassigned, so they age out first.
+const TM_TTL = { ip:7 * TM_DAY, net:7 * TM_DAY, device:30 * TM_DAY, fp:30 * TM_DAY, path:90 * TM_DAY };
+
+// One actor per source IP in this batch.
+function tmActors(rows) {
+  const actors = new Map();
+  for (const row of [...rows].sort((a,b) => Number(a.ts) - Number(b.ts))) {
+    const category = classifyAttackEvent(row);
+    const ts = Number(row.ts), ip = String(row.ip || "").slice(0, 64), host = String(row.host || "").toLowerCase().slice(0, 120);
+    if (!category || !Number.isFinite(ts) || !ip || !/^[a-z0-9.-]{3,120}$/.test(host)) continue;
+    let actor = actors.get(ip);
+    if (!actor) { actor = { first:ts, last:ts, times:[], indicators:new Map(), stages:new Map() }; actors.set(ip, actor); }
+    actor.last = ts; actor.times.push(ts);
+    const see = (kind, value) => {
+      if (!value) return;
+      // The public app keeps identifying evidence only as long as its raw events (7 days).
+      const ttl = PRO_HOSTS.has(host) && kind !== "path" ? Math.min(TM_TTL[kind], 7 * TM_DAY) : TM_TTL[kind];
+      const key = kind + "\n" + value, old = actor.indicators.get(key);
+      if (old) { old.last = ts; old.hits++; old.expires = Math.max(old.expires, ts + ttl); return; }
+      if (actor.indicators.size < 60) actor.indicators.set(key, { kind, value, first:ts, last:ts, hits:1, expires:ts + ttl });
+    };
+    see("ip", ip);
+    see("net", netKey(ip));
+    see("fp", String(row.ja4 || "").slice(0, 100));
+    see("device", String(row.fingerprint || "").slice(0, 64));
+    const path = String(row.path || "").replace(/^[A-Z]+\s+/, "").split("?", 1)[0].toLowerCase().slice(0, 160);
+    if (path.length > 1) see("path", path);
+    const key = host + "\n" + category.type;
+    const stage = actor.stages.get(key) || { host, type:category.type, first:ts, last:ts, requests:0, blocked:0, challenged:0, origin:0 };
+    stage.last = ts; stage.requests++;
+    if (row.action === "block") stage.blocked++;
+    if (row.action === "challenge") stage.challenged++;
+    if (Number(row.origin_contacted) === 1) stage.origin++;
+    actor.stages.set(key, stage);
+  }
+  return [...actors.values()];
+}
+
+// A shared address or device is enough. A shared client fingerprint or network is not:
+// popular libraries and hosting ranges are used by unrelated people, so each needs corroboration.
+function tmMatch(actor, index) {
+  const shared = new Map();
+  for (const [key, ind] of actor.indicators) for (const [id, expires] of index.get(key) || []) {
+    if (expires <= actor.first) continue;
+    const seen = shared.get(id) || { ip:0, net:0, fp:0, device:0, path:0 };
+    seen[ind.kind]++; shared.set(id, seen);
+  }
+  let best = null, bestScore = 0;
+  for (const [id, s] of shared) {
+    const linked = s.ip || s.device || (s.fp && s.path >= 2) || (s.net && (s.fp || s.path));
+    if (!linked) continue;
+    const score = s.device * 100 + s.ip * 80 + s.fp * 20 + s.net * 10 + Math.min(s.path, 9);
+    if (score > bestScore || (score === bestScore && id < best)) { best = id; bestScore = score; }
+  }
+  return best;
+}
+
+// known: indicator rows { campaign_id, kind, value, expires_at }. Returns the campaign id chosen for each actor.
+function correlateThreatActors(actors, known, newId = () => "cmp-" + crypto.randomUUID()) {
+  const index = new Map();
+  const remember = (key, id, expires) => {
+    if (!index.has(key)) index.set(key, new Map());
+    index.get(key).set(id, Math.max(index.get(key).get(id) || 0, expires));
+  };
+  for (const row of known) remember(row.kind + "\n" + row.value, row.campaign_id, Number(row.expires_at));
+  const assigned = [];
+  let created = 0, dropped = 0;
+  for (const actor of actors) {
+    let id = tmMatch(actor, index);
+    if (!id) {
+      if (created >= TM_MAX_NEW_PER_RUN) { dropped++; continue; }
+      id = newId(); created++;
+    }
+    for (const [key, ind] of actor.indicators) remember(key, id, ind.expires);
+    assigned.push({ id, actor });
+  }
+  return { assigned, created, dropped };
+}
+
+// Confidence that this is a real, current campaign. Computed on read so it decays without writes.
+function campaignConfidence(c, now = Date.now()) {
+  const base = Math.min(95, 20 + Math.min(25, 5 * Math.max(0, c.sources - 1)) + Math.min(20, 10 * Math.max(0, c.episodes - 1)) +
+    Math.min(15, 5 * Math.max(0, c.techniques - 1)) + Math.min(15, Math.floor(Math.log2(Math.max(1, c.requests))) * 3));
+  return Math.round(base * Math.pow(0.5, Math.max(0, now - c.last_seen) / TM_HALF_LIFE));
+}
+
+async function updateThreatMemory(env, now = Date.now()) {
+  if (!env.DB) return { processed:0 };
+  const state = await env.DB.prepare("SELECT (SELECT value FROM tm_state WHERE key='cursor') AS cursor, (SELECT MAX(rowid) FROM events) AS newest").first();
+  let cursor = Number(state?.cursor) || 0;
+  // Row ids restart if the event log was emptied.
+  if (cursor > (Number(state?.newest) || 0)) cursor = 0;
+  const rows = (await env.DB.prepare(`SELECT rowid AS seq,ts,ip,host,path,action,reasons,origin_contacted,suspicious,fingerprint,ja4
+    FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?`).bind(cursor, TM_BATCH).all()).results || [];
+  const actors = tmActors(rows);
+  const writes = [];
+  let result = { created:0, dropped:0 };
+  if (actors.length) {
+    const wanted = new Map();
+    for (const a of actors) for (const [key, i] of a.indicators) wanted.set(key, [i.kind, i.value]);
+    const known = (await env.DB.prepare(`SELECT i.campaign_id,i.kind,i.value,i.expires_at FROM json_each(?) j
+      JOIN tm_indicators i ON i.kind=json_extract(j.value,'$[0]') AND i.value=json_extract(j.value,'$[1]')
+      WHERE i.expires_at > ? ORDER BY i.last_seen DESC LIMIT 20000`)
+      .bind(JSON.stringify([...wanted.values()]), Math.min(...actors.map(a => a.first))).all()).results || [];
+    result = correlateThreatActors(actors, known);
+    const ids = [...new Set(result.assigned.map(x => x.id))];
+    const previous = new Map(((await env.DB.prepare("SELECT id,last_seen,episodes FROM tm_campaigns WHERE id IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(ids)).all()).results || []).map(r => [r.id, r]));
+    const campaigns = new Map(), indicators = new Map(), stages = new Map();
+    for (const { id, actor } of result.assigned) {
+      const c = campaigns.get(id) || { id, times:[] };
+      for (const t of actor.times) c.times.push(t);
+      campaigns.set(id, c);
+      for (const [key, i] of actor.indicators) {
+        const k = id + "\n" + key, o = indicators.get(k);
+        if (!o) indicators.set(k, { id, ...i });
+        else { o.first = Math.min(o.first, i.first); o.last = Math.max(o.last, i.last); o.hits += i.hits; o.expires = Math.max(o.expires, i.expires); }
+      }
+      for (const [key, s] of actor.stages) {
+        const k = id + "\n" + key, o = stages.get(k);
+        if (!o) stages.set(k, { id, ...s });
+        else { o.first = Math.min(o.first, s.first); o.last = Math.max(o.last, s.last); for (const f of ["requests","blocked","challenged","origin"]) o[f] += s[f]; }
+      }
+    }
+    // A new episode starts after 30 quiet minutes.
+    const campaignRows = [...campaigns.values()].map(({ id, times }) => {
+      times.sort((a,b) => a - b);
+      let last = previous.has(id) ? Number(previous.get(id).last_seen) : null, episodes = Number(previous.get(id)?.episodes) || 0;
+      for (const t of times) { if (last === null || t - last > TM_EPISODE_GAP) episodes++; last = Math.max(last ?? t, t); }
+      return { id, first:times[0], last, episodes, requests:times.length };
+    });
+    writes.push(
+      env.DB.prepare(`INSERT INTO tm_campaigns (id,first_seen,last_seen,episodes,requests)
+        SELECT value->>'id',value->>'first',value->>'last',value->>'episodes',value->>'requests' FROM json_each(?) WHERE true
+        ON CONFLICT(id) DO UPDATE SET first_seen=MIN(first_seen,excluded.first_seen),last_seen=MAX(last_seen,excluded.last_seen),episodes=excluded.episodes,requests=requests+excluded.requests`)
+        .bind(JSON.stringify(campaignRows)),
+      env.DB.prepare(`INSERT INTO tm_indicators (campaign_id,kind,value,first_seen,last_seen,hits,expires_at)
+        SELECT value->>'id',value->>'kind',value->>'value',value->>'first',value->>'last',value->>'hits',value->>'expires' FROM json_each(?) WHERE true
+        ON CONFLICT(campaign_id,kind,value) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen),hits=hits+excluded.hits,expires_at=MAX(expires_at,excluded.expires_at)`)
+        .bind(JSON.stringify([...indicators.values()])),
+      env.DB.prepare(`INSERT INTO tm_stages (campaign_id,host,type,first_seen,last_seen,requests,blocked,challenged,origin_contacted)
+        SELECT value->>'id',value->>'host',value->>'type',value->>'first',value->>'last',value->>'requests',value->>'blocked',value->>'challenged',value->>'origin' FROM json_each(?) WHERE true
+        ON CONFLICT(campaign_id,host,type) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen),requests=requests+excluded.requests,blocked=blocked+excluded.blocked,challenged=challenged+excluded.challenged,origin_contacted=origin_contacted+excluded.origin_contacted`)
+        .bind(JSON.stringify([...stages.values()])));
+  }
+  if (rows.length) writes.push(env.DB.prepare("INSERT INTO tm_state (key,value) VALUES ('cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(Number(rows[rows.length - 1].seq)));
+  writes.push(
+    env.DB.prepare("DELETE FROM tm_indicators WHERE expires_at <= ?").bind(now),
+    env.DB.prepare("DELETE FROM tm_campaigns WHERE last_seen < ? OR id NOT IN (SELECT id FROM tm_campaigns ORDER BY last_seen + (CASE WHEN episodes > 1 THEN ? ELSE 0 END) DESC LIMIT ?)").bind(now - TM_CAMPAIGN_TTL, 30 * TM_DAY, TM_MAX_CAMPAIGNS),
+    env.DB.prepare("DELETE FROM tm_indicators WHERE campaign_id NOT IN (SELECT id FROM tm_campaigns)"),
+    env.DB.prepare("DELETE FROM tm_stages WHERE campaign_id NOT IN (SELECT id FROM tm_campaigns)"));
+  // One transaction: evidence and cursor move together, so a failed run is simply retried.
+  await env.DB.batch(writes);
+  if (result.dropped) console.warn("threat memory: new-campaign limit reached, sources skipped", result.dropped);
+  return { processed:rows.length, created:result.created, dropped:result.dropped, backlog:rows.length === TM_BATCH };
+}
+
+async function readThreatMemory(env, now = Date.now()) {
+  if (!env.DB) return { available:false, reason:"Threat memory database unavailable." };
+  const campaigns = (await env.DB.prepare(`SELECT c.id,c.first_seen,c.last_seen,c.episodes,c.requests,
+      (SELECT COUNT(*) FROM tm_indicators i WHERE i.campaign_id=c.id AND i.kind='ip') AS sources,
+      (SELECT COUNT(DISTINCT type) FROM tm_stages s WHERE s.campaign_id=c.id) AS techniques
+    FROM tm_campaigns c ORDER BY c.last_seen DESC LIMIT 40`).all()).results || [];
+  const ids = JSON.stringify(campaigns.map(c => c.id));
+  const [stages, indicators] = (await env.DB.batch([
+    env.DB.prepare("SELECT * FROM tm_stages WHERE campaign_id IN (SELECT value FROM json_each(?)) ORDER BY first_seen").bind(ids),
+    env.DB.prepare(`SELECT campaign_id,kind,value,hits FROM (SELECT campaign_id,kind,value,hits,
+        ROW_NUMBER() OVER (PARTITION BY campaign_id,kind ORDER BY hits DESC,last_seen DESC) AS n
+      FROM tm_indicators WHERE campaign_id IN (SELECT value FROM json_each(?)) AND kind <> 'device' AND expires_at > ?) WHERE n <= 10`).bind(ids, now),
+  ])).map(r => r.results || []);
+  return { available:true, kind:"threat-memory-v1",
+    note:"Correlation of Worker-recorded suspicious requests. Shared evidence does not prove a single actor. Source counts include only addresses still retained.",
+    campaigns:campaigns.map(c => ({ ...c, recurring:c.episodes > 1, confidence:campaignConfidence(c, now),
+      hosts:[...new Set(stages.filter(s => s.campaign_id === c.id).map(s => s.host))],
+      progression:stages.filter(s => s.campaign_id === c.id).map(({ campaign_id, ...s }) => s),
+      evidence:indicators.filter(i => i.campaign_id === c.id).map(({ campaign_id, ...i }) => i) })) };
+}
+
 async function stats(env, range) {
   const days = range === "7d" ? 7 : 1;
   const since = Date.now() - days * 86400e3;
@@ -2973,7 +3161,7 @@ async function dashboard(request, env, ctx) {
     analysisIp=canonicalClientIp(typeof body?.ip==="string"?body.ip.trim():null);
     if (!analysisIp || !isPublicLookupIp(analysisIp)) return Response.json({error:"Only a public IP can be analyzed."},{status:400});
   }
-  const expensive = (url.pathname === "/api/stats" || url.pathname === "/api/incidents") && request.method === "GET" || (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis") && request.method === "POST";
+  const expensive = (url.pathname === "/api/stats" || url.pathname === "/api/incidents" || url.pathname === "/api/threat-memory") && request.method === "GET" || (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis") && request.method === "POST";
   if (expensive) {
     if (!env.RATE || typeof actor.sub !== "string" || !actor.sub || actor.sub.length>128) return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}});
     try {
@@ -2999,6 +3187,10 @@ async function dashboard(request, env, ctx) {
   if (url.pathname === "/api/incidents" && request.method === "GET") {
     try { return Response.json(await readAttackIncidents(env),{headers:{"cache-control":"no-store"}}); }
     catch { return Response.json({error:"Incident evidence unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
+  }
+  if (url.pathname === "/api/threat-memory" && request.method === "GET") {
+    try { return Response.json(await readThreatMemory(env),{headers:{"cache-control":"no-store"}}); }
+    catch { return Response.json({error:"Threat memory unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
   }
   if (url.pathname === "/api/incident-analysis" && request.method === "POST") {
     const bytes=await boundedBody(request,256);
@@ -3539,12 +3731,13 @@ const gateway = {
       await syncWafList(env).catch((e) => console.error("waf sync failed", e && e.message));
       try { const cf = await cloudflareForensics(env, "24h"); await persistCloudflareSnapshot(env, cf); }
       catch (e) { console.error("snapshot failed", e && e.message); }
+      await updateThreatMemory(env).catch((e) => console.error("threat memory failed", e && e.message));
       if (env.DB) await env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(Date.now() - 7 * 86400e3).run();
     })());
   },
 };
 export default gateway;
-export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident };
+export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }
@@ -3593,8 +3786,8 @@ export class RateLimiter extends DurableObject {
     });
   }
   async reserveDashboard(actor, route) {
-    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/incidents","/api/incident-analysis"].includes(route)) return false;
-    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"||route==="/api/incidents"?6:3;
+    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/incidents","/api/incident-analysis","/api/threat-memory"].includes(route)) return false;
+    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"||route==="/api/incidents"||route==="/api/threat-memory"?6:3;
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("dashboard-cost"), state=old?.window===window?old:{window,total:0,users:{}};
       const key=actor+":"+route, mine=Number(state.users[key]||0);
