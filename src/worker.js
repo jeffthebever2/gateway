@@ -1,17 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
 
 /* Feeds: weight = points added on a hit. cat = what the list tracks. */
+// Curated lists of whole criminal networks publish blocks up to /12, which the general limits reject.
+const NETWORK_LIST_LIMITS = { maxBlock: 2097152, maxIps: 32000000 };
 const FEEDS = [
-  { id: "spamhaus_drop", name: "Spamhaus DROP", cat: "hijacked networks", w: 50, url: "https://www.spamhaus.org/drop/drop_v4.json" },
+  { id: "spamhaus_drop", limits: NETWORK_LIST_LIMITS, name: "Spamhaus DROP", cat: "hijacked networks", w: 50, url: "https://www.spamhaus.org/drop/drop_v4.json" },
   { id: "feodo", name: "abuse.ch Feodo C2", cat: "botnet C2", w: 50, url: "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt" },
-  { id: "firehol_l1", name: "FireHOL Level 1", cat: "aggregate", w: 35, url: "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset" },
+  { id: "firehol_l1", limits: NETWORK_LIST_LIMITS, name: "FireHOL Level 1", cat: "aggregate", w: 35, url: "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset" },
   { id: "botvrij", name: "botvrij.eu", cat: "malware IOCs", w: 30, url: "https://www.botvrij.eu/data/ioclist.ip-dst.raw" },
   { id: "dshield", name: "DShield top blocks", cat: "attackers", w: 30, url: "https://feeds.dshield.org/block.txt", fmt: "dshield" },
   { id: "et_compromised", name: "ET compromised", cat: "compromised hosts", w: 30, url: "https://rules.emergingthreats.net/blockrules/compromised-ips.txt" },
   { id: "ipsum3", name: "IPsum (3+ lists)", cat: "aggregate", w: 35, url: "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt" },
   { id: "tor_exit", name: "Tor exit nodes", cat: "anonymizer", w: 30, url: "https://check.torproject.org/torbulkexitlist" },
   { id: "isc_top", name: "SANS ISC top attackers", cat: "attackers", w: 25, url: "https://isc.sans.edu/api/sources/attacks/1000/?json", fmt: "isc" },
-  { id: "et_block", name: "ET block list", cat: "attackers", w: 30, url: "https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt" },
+  { id: "et_block", limits: NETWORK_LIST_LIMITS, name: "ET block list", cat: "attackers", w: 30, url: "https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt" },
   { id: "cins", name: "CINS Army", cat: "attackers", w: 25, url: "https://cinsscore.com/list/ci-badguys.txt" },
   { id: "binarydefense", name: "Binary Defense", cat: "attackers", w: 25, url: "https://www.binarydefense.com/banlist.txt" },
   { id: "mass_scanner", name: "Maltrail mass scanners", cat: "scanners", w: 35, url: "https://raw.githubusercontent.com/stamparm/maltrail/master/data/mass_scanner.txt" },
@@ -23,11 +25,11 @@ const FEEDS = [
   { id: "spam_bots", name: "Spam bot lists (StopForumSpam, BotScout, Sblam, CleanTalk)", cat: "spam bots", w: 25, urls: ["https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/stopforumspam_7d.ipset", "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/botscout_1d.ipset", "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/sblam.ipset", "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/cleantalk_new_7d.ipset"] },
   { id: "nerd_bad", name: "CESNET NERD bad reputation", cat: "attackers", w: 40, url: "https://nerd.cesnet.cz/nerd/data/bad_ips.txt" },
   { id: "firehol_l2", name: "FireHOL Level 2", cat: "aggregate", w: 25, url: "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level2.netset" },
-  { id: "threatfox", name: "ThreatFox recent IOCs", cat: "malware IOCs", w: 60, url: "https://threatfox-api.abuse.ch/api/v1/", fmt: "threatfox" },
+  { id: "threatfox", maxBytes: 16 * 1024 * 1024, name: "ThreatFox recent IOCs", cat: "malware IOCs", w: 60, url: "https://threatfox-api.abuse.ch/api/v1/", fmt: "threatfox" },
   { id: "vpn_ranges", name: "X4BNet VPN ranges", cat: "anonymizer", w: 35, url: "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt" },
   { id: "firehol_webserver", name: "FireHOL web server attackers", cat: "attackers", w: 40, url: "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_webserver.netset" },
   { id: "firehol_l3", name: "FireHOL Level 3 (30d)", cat: "aggregate", w: 20, url: "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level3.netset" },
-  { id: "spamhaus_drop_v6", name: "Spamhaus DROP IPv6", cat: "hijacked networks", w: 50, url: "https://www.spamhaus.org/drop/drop_v6.json" },
+  { id: "spamhaus_drop_v6", limits: { minBits: 24 }, name: "Spamhaus DROP IPv6", cat: "hijacked networks", w: 50, url: "https://www.spamhaus.org/drop/drop_v6.json" },
   { id: "firehol_webclient", name: "FireHOL web client abusers", cat: "attackers", w: 25, url: "https://iplists.firehol.org/files/firehol_webclient.netset" },
   { id: "honeypot_web", name: "Project Honey Pot web abusers", cat: "attackers", w: 30, urls: ["https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/php_commenters_30d.ipset", "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/php_harvesters_30d.ipset", "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/php_spammers_30d.ipset", "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/php_dictionary_30d.ipset"] },
   { id: "bl_apache", name: "blocklist.de web-server attacks", cat: "attackers", w: 40, url: "https://lists.blocklist.de/lists/apache.txt" },
@@ -349,22 +351,22 @@ async function fetchMulti(urls) {
   return parts.every((p) => !p.trim()) ? new Response("all sources failed", { status: 502 }) : new Response(text, { status: 200 });
 }
 const FEED_MAX_BYTES = 4 * 1024 * 1024;
-async function boundedFeedText(response) {
-  if (Number(response.headers.get("content-length")) > FEED_MAX_BYTES) throw Error("feed exceeds byte limit");
-  const bytes = await boundedBody({headers:response.headers,body:response.body}, FEED_MAX_BYTES);
+async function boundedFeedText(response, max = FEED_MAX_BYTES) {
+  if (Number(response.headers.get("content-length")) > max) throw Error("feed exceeds byte limit");
+  const bytes = await boundedBody({headers:response.headers,body:response.body}, max);
   if (!bytes) throw Error("feed exceeds byte limit");
   return new TextDecoder().decode(bytes);
 }
-function validateFeedCandidate(parsed, previous, oldV4, oldV6) {
-  const arr=parsed.v4, v6=parsed.v6;
+function validateFeedCandidate(parsed, previous, oldV4, oldV6, limits = {}) {
+  const arr=parsed.v4, v6=parsed.v6, { maxBlock = 65536, maxIps = 4000000, minBits = 32 } = limits;
   if (arr.length/2 > 50000 || v6.length > 50000) throw Error("feed has too many ranges");
   let ips=0;
   for (let i=0;i<arr.length;i+=2) {
     const width=arr[i+1]-arr[i]+1;
-    if (width>65536) throw Error("feed contains an excessively broad IPv4 range");
+    if (width>maxBlock) throw Error("feed contains an excessively broad IPv4 range");
     ips+=width;
   }
-  if (ips>4000000 || v6.some(r=>r.bits<32)) throw Error("feed exceeds address-space limit");
+  if (ips>maxIps || v6.some(r=>r.bits<minBits)) throw Error("feed exceeds address-space limit");
   if (Number(previous?.ips)>0 && ips>Math.max(Number(previous.ips)*2, Number(previous.ips)+65536)) throw Error("feed growth requires review");
   if (oldV4 && oldV4.length%2===0 && oldV4.length) {
     let uncovered=0,j=0;
@@ -387,6 +389,26 @@ function validateFeedCandidate(parsed, previous, oldV4, oldV6) {
   }
   return ips;
 }
+function sameWords(buffer, words) {
+  if (!buffer || buffer.byteLength !== words.byteLength) return false;
+  const old = new Uint32Array(buffer);
+  return old.every((v, i) => v === words[i]);
+}
+/* Whole networks run by criminals. Matched by ASN, so it does not use one of the 32 IP list slots. */
+const ASN_DROP = { id: "spamhaus_asn_drop", name: "Spamhaus ASN-DROP", cat: "hijacked networks", w: 50 };
+const ASN_DROP_MAX_AGE_MS = 7 * 86400e3;
+// Spamhaus asks for at most about one download a day. A bad download keeps the previous list.
+async function updateAsnDrop(env, now = Date.now()) {
+  const old = await env.INTEL.get("asndrop", "json").catch(() => null);
+  if (old && now - old.at < 22 * 3600e3) return old;
+  const res = await fetch("https://www.spamhaus.org/drop/asndrop.json", { headers: { "user-agent": "scotthome-threat-gateway/2.0 (+security@agentictrader.org)" }, cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const asns = [...new Set([...(await boundedFeedText(res)).matchAll(/"asn"\s*:\s*(\d+)/g)].map((m) => Number(m[1])))].filter((n) => n > 0);
+  if (!asns.length || asns.length > 5000 || (old && asns.length > old.asns.length * 2 + 50)) throw new Error("unexpected ASN list size " + asns.length);
+  const next = { at: now, asns };
+  await env.INTEL.put("asndrop", JSON.stringify(next));
+  return next;
+}
 async function updateFeeds(env) {
   const prev = (await env.INTEL.get("status", "json")) || {};
   const status = {};
@@ -397,17 +419,18 @@ async function updateFeeds(env) {
       if (f.fmt === "threatfox" && !env.THREATFOX_AUTH_KEY) throw new Error("THREATFOX_AUTH_KEY not configured");
       const res = f.urls ? await fetchMulti(f.urls) : await fetch(f.url, f.fmt === "threatfox" ? { method: "POST", headers: { "user-agent": "scotthome-threat-gateway/2.0 (+security@agentictrader.org)", accept: "application/json", "content-type": "application/json", "Auth-Key": env.THREATFOX_AUTH_KEY }, body: JSON.stringify({ query: "get_iocs", days: 7 }), cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(8000) } : { headers: { "user-agent": "scotthome-threat-gateway/2.0 (+security@agentictrader.org)" }, cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(8000) });
       if (!res.ok) throw new Error("HTTP " + res.status);
-      const body = await boundedFeedText(res);
+      const body = await boundedFeedText(res, f.maxBytes);
       const text = f.id === "spamhaus_drop_v6" ? [...body.matchAll(/"cidr":"([^"]+)"/g)].map((m) => m[1]).join(String.fromCharCode(10)) : body;
       const parsed = f.fmt === "threatfox" ? parseThreatFoxFeed(text) : { v4: parseFeed(text, f.fmt), v6: parseIPv6Feed(text) };
       const arr = parsed.v4;
       const v6 = parsed.v6;
       if (arr.length === 0 && v6.length === 0) throw new Error("parsed 0 ranges");
       const [oldRaw,oldV6]=await Promise.all([env.INTEL.get("feed:"+f.id,"arrayBuffer").catch(()=>null),env.INTEL.get("feed6:"+f.id,"json").catch(()=>null)]);
-      const ips = validateFeedCandidate(parsed, prev[f.id], oldRaw && oldRaw.byteLength%8===0 ? new Uint32Array(oldRaw):null,oldV6);
+      const ips = validateFeedCandidate(parsed, prev[f.id], oldRaw && oldRaw.byteLength%8===0 ? new Uint32Array(oldRaw):null,oldV6,f.limits);
       perFeed[bit] = { v4: arr, v6 };
-      await env.INTEL.put("feed:" + f.id, arr.buffer);
-      await env.INTEL.put("feed6:" + f.id, JSON.stringify(v6));
+      // Most lists are unchanged between runs; skipping those writes saves KV usage.
+      if (!sameWords(oldRaw, arr)) await env.INTEL.put("feed:" + f.id, arr.buffer);
+      if (JSON.stringify(oldV6) !== JSON.stringify(v6)) await env.INTEL.put("feed6:" + f.id, JSON.stringify(v6));
       status[f.id] = { name: f.name, cat: f.cat, weight: f.w, ok: true, ranges: arr.length / 2, ipv6Ranges: v6.length, ips, fetchedAt: Date.now(), ms: Date.now() - t0 };
     } catch (e) {
       const old = await env.INTEL.get("feed:" + f.id, "arrayBuffer").catch(() => null);
@@ -417,6 +440,7 @@ async function updateFeeds(env) {
       status[f.id] = { ...(prev[f.id] || {}), name: f.name, cat: f.cat, weight: f.w, ok: false, stale: !!perFeed[bit], error: String(e.message || e).slice(0, 120), failedAt: Date.now() };
     }
   }));
+  await updateAsnDrop(env).catch((e) => console.error("ASN list refresh failed", e && e.message));
   const t0 = Date.now();
   const { index, unique, segments } = buildIndex(perFeed.map((p) => p && p.v4));
   const index6 = buildIndex6(perFeed);
@@ -434,16 +458,18 @@ const INDEX_DEADLINE_MS = 650;
 let intel = { at:0, builtAt:0, v4:null, v6:null, loading:null };
 function usableIndex(state,now=Date.now()) {
   if (!state.v4 || (state.builtAt && now-state.builtAt>INDEX_MAX_AGE_MS)) return { available:false, v4:null, v6:null };
-  return { v4:state.v4, v6:state.v6, available:true, stale:now-state.at>CACHE_MS, builtAt:state.builtAt };
+  return { v4:state.v4, v6:state.v6, asns:state.asns, available:true, stale:now-state.at>CACHE_MS, builtAt:state.builtAt };
 }
 async function fetchIndex(env) {
-  const [raw, v6] = await Promise.all([
+  const [raw, v6, drop] = await Promise.all([
     env.INTEL.getWithMetadata("index", { type:"arrayBuffer", cacheTtl:300 }),
     env.INTEL.get("index6","json"),
+    env.INTEL.get("asndrop","json").catch(()=>null),
   ]);
   const buf = raw?.value, builtAt = Number(raw?.metadata?.builtAt)||0;
   if (!buf || buf.byteLength%12 || !builtAt || Date.now()-builtAt>INDEX_MAX_AGE_MS) throw Error("Threat index missing, invalid or stale");
-  return { at:Date.now(), builtAt, v4:new Uint32Array(buf), v6:v6||{} };
+  const asns = new Set(drop && Date.now()-drop.at<ASN_DROP_MAX_AGE_MS ? drop.asns : []);
+  return { at:Date.now(), builtAt, v4:new Uint32Array(buf), v6:v6||{}, asns };
 }
 function getIndex(env,ctx) {
   const state=intel, current=usableIndex(state);
@@ -565,6 +591,7 @@ async function humanBeacon(request, env, ip, ctx) {
       return new Response(null, { status: 403, headers });
     }
   }
+  noteVisitor(ctx, env, request, ip, 0);
   const exp = Date.now() + HUMAN_TTL * 1000;
   const bind = await humanBinding(env, request, ip);
   const sig = await hmac(env.COOKIE_SECRET, "human|" + exp + "|" + bind);
@@ -818,8 +845,10 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
     if (w) mask = lookup6(index.v6, w);
   }
   const feedHits = [];
-  if (mask) {
+  const asnListed = !!index?.asns?.has(Number(request.cf?.asn));
+  if (mask || asnListed) {
     let strongest=0;
+    if (asnListed) { strongest=ASN_DROP.w; feedHits.push(ASN_DROP); reasons.push("feed:"+ASN_DROP.id); }
     FEEDS.forEach((f,bit)=>{if(mask&(2**bit)){ strongest=Math.max(strongest,Math.round(f.w*(TUNE[f.id]||1))); feedHits.push(f); reasons.push("feed:"+f.id); }});
     // A single supplier cannot force a challenge for an otherwise clean visitor.
     add("threat", feedHits.length === 1 ? 10 : Math.min(45, strongest + 5 * (feedHits.length - 1)), "scheduled reputation hint, not independent proof");
@@ -1112,6 +1141,7 @@ async function verify(request, env, ip, ctx) {
   if (!j) return new Response("Verification unavailable. Reload the previous page to retry.", { status: 503, headers: noStore });
   if (!turnstileMatches(j, request, "gw_challenge")) return new Response(null, { status: 303, headers: { ...noStore, location: ret } });
   const pass = await makePass(env, ip);
+  noteVisitor(ctx, env, request, ip, 0);
   const cf = request.cf || {};
   logEvent(ctx, env, { ts: Date.now(), ip, country: cf.country || "", asn: cf.asn || 0, asorg: cf.asOrganization || "", host: new URL(request.url).hostname, path: ret.slice(0, 200), ua: (request.headers.get("user-agent") || "").slice(0, 200), score: 0, action: "verified", reasons: "turnstile solved", weight: 1, ...cfIntel(request), mitigationSource: "Cloudflare Turnstile · verified" });
   return new Response(null, { status: 303, headers: { ...noStore, location: ret, "set-cookie": `gw_pass=${pass}; Path=/; Max-Age=${PASS_HOURS * 3600}; Secure; HttpOnly; SameSite=Lax` } });
@@ -1891,14 +1921,18 @@ async function updateVulnerabilities(env, settings, now) {
 /* Phase 3: providers, budgets, redaction. Allocation of a 10,000 neuron day. Costs are deliberate over-estimates. */
 const NEURON_BUDGET = Object.freeze({ critical:5000, emerging:2000, dashboard:1000, reserve:2000 });
 const NEURON_COST = 100;
+// Hard stop below the 10,000 included neurons: past that, Workers Paid bills instead of refusing.
+const NEURON_DAILY_CAP = 9000;
 const WORKERS_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 // Used for the older explanation calls so all Workers AI use is counted against one budget.
 async function meteredAI(env, category, args) {
-  if (env.RATE) {
-    const gate = env.RATE.get(env.RATE.idFromName("inference-budget"));
-    if (!await gate.reserveInference(category, NEURON_COST)) throw new Error("AI budget reached");
-  }
-  return env.AI.run(WORKERS_AI_MODEL, args);
+  // No budget counter means no AI call: every caller has a plain fallback.
+  if (!env.RATE) throw new Error("AI budget unavailable");
+  const gate = env.RATE.get(env.RATE.idFromName("inference-budget"));
+  if (!await gate.reserveInference(category, NEURON_COST)) throw new Error("AI budget reached");
+  // Bounded input and output keep one call inside the NEURON_COST estimate.
+  return env.AI.run(WORKERS_AI_MODEL, { ...args, max_tokens:Math.min(args.max_tokens || 180, 200),
+    messages:args.messages.map((m) => ({ ...m, content:String(m.content).slice(0, 4000) })) });
 }
 function redactForInference(text) {
   return String(text)
@@ -1909,23 +1943,37 @@ function redactForInference(text) {
     .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[token]")
     .slice(0, 4000);
 }
-// Groq first when a key is set, Workers AI as backup, recorded facts if neither answers.
+// Providers whose keys are stored on the AI Gateway (alias "default"), tried in order with a daily call limit each.
+const AI_GATEWAY_ID = "default";
+const STORED_PROVIDERS = Object.freeze([
+  { name:"openrouter", label:"OpenRouter", endpoint:"v1/chat/completions", model:"openrouter/free", limit:40 },
+  { name:"groq", label:"Groq", endpoint:"chat/completions", model:"openai/gpt-oss-120b", limit:200, extra:{ reasoning_effort:"low" } },
+  { name:"google-ai-studio", label:"Google", endpoint:"v1beta/openai/chat/completions", model:"gemini-3.6-flash", limit:20 },
+  { name:"mistral", label:"Mistral", endpoint:"v1/chat/completions", model:"mistral-small-latest", limit:50 },
+]);
+async function askStoredProvider(env, p, messages) {
+  let timer;
+  const call = (async () => {
+    // The binding authenticates to the gateway, which adds the stored key. No key passes through this Worker.
+    const r = await env.AI.gateway(AI_GATEWAY_ID).run({ provider:p.name, endpoint:p.endpoint,
+      headers:{ "content-type":"application/json" }, query:{ model:p.model, messages, max_tokens:600, temperature:0.1, ...p.extra } });
+    return r.ok ? String((await r.json()).choices?.[0]?.message?.content || "").trim().slice(0, 800) : "";
+  })();
+  try { return await Promise.race([call, new Promise((_, no) => { timer = setTimeout(() => no(new Error("timeout")), 8000); })]); }
+  finally { clearTimeout(timer); }
+}
+// Stored-key providers first, Workers AI as backup, recorded facts if none answers.
 async function investigateWithAI(env, category, facts, fallback) {
   const gate = env.RATE?.get(env.RATE.idFromName("inference-budget"));
   if (!gate) return { text:fallback, source:"recorded signals" };
   const messages = [
     { role:"system", content:"Summarize this observed web-security campaign in at most 2 short sentences of everyday English that a non-technical person understands. Use only the JSON facts. Do not claim intent, attribution, a vulnerability or a successful exploit." },
     { role:"user", content:redactForInference(JSON.stringify(facts)) }];
-  if (env.GROQ_API_KEY && await gate.reserveProvider("groq", 200).catch(() => false)) {
-    try {
-      const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
-      const r = await fetch("https://api.groq.com/openai/v1/chat/completions", { method:"POST", signal:AbortSignal.timeout(8000),
-        headers:{ authorization:"Bearer " + env.GROQ_API_KEY, "content-type":"application/json" },
-        body:JSON.stringify({ model, messages, max_completion_tokens:600, temperature:0.1, ...(model.includes("gpt-oss") ? { reasoning_effort:"low" } : {}) }) });
-      const text = r.ok ? String((await r.json()).choices?.[0]?.message?.content || "").trim().slice(0, 800) : "";
-      await gate.recordProvider("groq", !!text).catch(() => {});
-      if (text) return { text, source:"Groq" };
-    } catch { await gate.recordProvider("groq", false).catch(() => {}); }
+  for (const p of env.AI?.gateway ? STORED_PROVIDERS : []) {
+    if (!await gate.reserveProvider(p.name, p.limit).catch(() => false)) continue;
+    const text = await askStoredProvider(env, p, messages).catch(() => "");
+    await gate.recordProvider(p.name, !!text).catch(() => {});
+    if (text) return { text, source:p.label };
   }
   if (env.AI && await gate.reserveInference(category, NEURON_COST).catch(() => false)) {
     try {
@@ -1936,6 +1984,87 @@ async function investigateWithAI(env, category, facts, fallback) {
   }
   return { text:fallback, source:"recorded signals" };
 }
+
+/* Diagnostics: one small request per configured key. Reports status and any rate-limit headers, never a key. */
+function safeDetail(text) {
+  return redactForInference(String(text || "")).replace(/\b(?:sk|gsk|hf|AIza)[-_]?[\w*.-]{6,}/g, "[key]").replace(/\s+/g, " ").slice(0, 160);
+}
+function limitHeaders(headers) {
+  return [...headers].filter(([k]) => /ratelimit|rate-limit|retry-after/i.test(k)).slice(0, 12)
+    .map(([k, v]) => k.replace(/^x-/, "") + ": " + String(v).slice(0, 40));
+}
+async function checkResponse(response, judge) {
+  const text = await response.text();
+  const bad = judge ? judge(itParse(text, null), response) : response.ok ? "" : text;
+  return { ok:!bad, detail:bad ? safeDetail("HTTP " + response.status + " " + bad) : "HTTP " + response.status, limits:limitHeaders(response.headers) };
+}
+async function testKeys(env) {
+  const gate = env.RATE?.get(env.RATE.idFromName("inference-budget"));
+  const get = (url, init) => fetch(url, { ...init, signal:AbortSignal.timeout(8000) });
+  const ping = [{ role:"user", content:"Reply with OK" }];
+  const stored = (name, endpoint, query) => async () => {
+    let timer;
+    const call = env.AI.gateway(AI_GATEWAY_ID).run({ provider:name, endpoint, headers:{ "content-type":"application/json" }, query });
+    try { return await checkResponse(await Promise.race([call, new Promise((_, no) => { timer = setTimeout(() => no(new Error("timed out")), 8000); })])); }
+    finally { clearTimeout(timer); }
+  };
+  const turnstile = (secret) => async () => {
+    const body = new FormData(); body.append("secret", secret); body.append("response", "diagnostic");
+    // A good secret rejects only the made-up response.
+    return checkResponse(await get("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method:"POST", body }),
+      (j) => !j ? "no answer" : (j["error-codes"] || []).some((c) => /secret/.test(c)) ? "secret rejected" : "");
+  };
+  const checks = [
+    ...STORED_PROVIDERS.map((p) => ({ name:p.label, provider:p.name, limit:p.limit, set:!!env.AI?.gateway,
+      run:stored(p.name, p.endpoint, { model:p.model, messages:ping, max_tokens:200, ...p.extra }) })),
+    { name:"Hugging Face", set:!!env.AI?.gateway, run:stored("huggingface", "distilbert/distilbert-base-uncased-finetuned-sst-2-english", { inputs:"OK" }) },
+    { name:"Workers AI", set:!!env.AI, run:async () => { await meteredAI(env, "dashboard", { messages:ping, max_tokens:5 }); return { ok:true, detail:"answered", limits:["9,000 neurons a day (gateway cap)"] }; } },
+    { name:"AbuseIPDB", set:!!env.ABUSEIPDB_KEY, run:async () => checkResponse(await get("https://api.abuseipdb.com/api/v2/check?ipAddress=8.8.8.8", { headers:{ Key:env.ABUSEIPDB_KEY, Accept:"application/json" } })) },
+    { name:"ThreatFox", set:!!env.THREATFOX_AUTH_KEY, run:async () => checkResponse(await get("https://threatfox-api.abuse.ch/api/v1/", { method:"POST", headers:{ "content-type":"application/json", "Auth-Key":env.THREATFOX_AUTH_KEY }, body:JSON.stringify({ query:"search_ioc", search_term:"8.8.8.8" }) }),
+      (j, r) => r.ok && /^(ok|no_result)$/.test(j?.query_status) ? "" : j?.query_status || "rejected") },
+    { name:"Cloudflare read token", set:!!env.CF_API_TOKEN, run:async () => checkResponse(await get("https://api.cloudflare.com/client/v4/graphql", { method:"POST", headers:{ authorization:"Bearer " + env.CF_API_TOKEN, "content-type":"application/json" }, body:JSON.stringify({ query:"query($zone:String!){viewer{zones(filter:{zoneTag:$zone}){zoneTag}}}", variables:{ zone:CF_ZONE_IDS[0] } }) }),
+      (j, r) => r.ok && !j?.errors?.length && j?.data?.viewer?.zones?.length ? "" : j?.errors?.[0]?.message || "no zone access") },
+    { name:"Cloudflare list token", set:!!(env.CF_OPS_TOKEN && env.WAF_LIST_ID), run:async () => checkResponse(await get("https://api.cloudflare.com/client/v4/accounts/" + ACCOUNT_ID + "/rules/lists/" + env.WAF_LIST_ID, { headers:{ authorization:"Bearer " + env.CF_OPS_TOKEN } }),
+      (j, r) => r.ok && j?.success ? "" : j?.errors?.[0]?.message || "rejected") },
+    { name:"Turnstile (challenge)", set:!!env.TURNSTILE_SECRET, run:turnstile(env.TURNSTILE_SECRET) },
+    { name:"Turnstile (invisible)", set:!!env.TURNSTILE_INVISIBLE_SECRET, run:turnstile(env.TURNSTILE_INVISIBLE_SECRET) },
+  ];
+  const results = await Promise.all(checks.map(async (c) => {
+    if (!c.set) return { name:c.name, ok:null, detail:"not set up", limits:[] };
+    if (c.provider && !await gate?.reserveProvider(c.provider, c.limit).catch(() => false)) return { name:c.name, ok:null, detail:"skipped: today's call cap is used up", limits:[] };
+    const result = await c.run().catch((error) => ({ ok:false, detail:safeDetail(error?.message || "failed"), limits:[] }));
+    if (c.provider) await gate.recordProvider(c.provider, result.ok).catch(() => {});
+    return { name:c.name, ...result };
+  }));
+  results.push({ name:"Sendblue (texts)", ok:null, detail:"not tested: a test would send a real text", limits:[] });
+  return { at:Date.now(), results };
+}
+const KEY_TEST_PANEL = "<script>(" + function keyTest() {
+  const home = document.querySelector(".tg .wrap > details") || document.body;
+  const box = document.createElement("section"); box.id = "gwKeys"; box.style.cssText = "margin:12px 0;padding:12px;border:1px solid currentColor;border-radius:8px";
+  const make = (parent, tag, text) => { const n = document.createElement(tag); if (text != null) n.textContent = text; parent.append(n); return n; };
+  make(box, "strong", "Key check");
+  make(box, "p", "Sends one small request with each key. Limits appear when the service reports them.");
+  const button = make(box, "button", "Test all keys"); button.type = "button"; button.className = "btn";
+  const status = make(box, "p"); status.setAttribute("role", "status");
+  const list = make(box, "div"); list.style.cssText = "display:grid;gap:8px;overflow-wrap:anywhere";
+  button.onclick = async () => {
+    button.disabled = true; status.textContent = "Testing…"; list.textContent = "";
+    try {
+      const r = await fetch("/api/key-test", { method:"POST", credentials:"same-origin" }), d = await r.json();
+      if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+      status.textContent = "Tested " + new Date(d.at).toLocaleTimeString() + ".";
+      for (const row of d.results) {
+        const item = make(list, "div");
+        make(item, "strong", row.name + ": " + (row.ok === true ? "working" : row.ok === false ? "failing" : "skipped"));
+        make(item, "div", row.detail);
+        if (row.ok !== null) make(item, "div", row.limits.length ? row.limits.join(" · ") : "No limits reported.");
+      }
+    } catch (error) { status.textContent = "Test failed: " + error.message; }
+    button.disabled = false;
+  };
+  home.append(box);
+} + ")();</" + "script>";
 
 /* Phase 4: investigate campaigns, not single addresses. */
 function assessCampaign(c, stages, relevant = [], now = Date.now()) {
@@ -2124,6 +2253,51 @@ async function labelCampaign(env, id, verdict, now = Date.now()) {
   return true;
 }
 
+/* ---------- Learned bot score (watch-only) ----------
+   Naive Bayes over how a client presents itself. Labels come from behaviour the gateway is sure of
+   (probes and traps = bot, a solved Turnstile = person). Paths are never features, so it can recognise a
+   scanner's client before it probes. Each example is guessed before it is learned. It never decides anything. */
+const LS_MIN = 50, LS_DAILY_CAP = 500;
+const LS_BOT_EVIDENCE = /probe path|exploit-like|trap host|tripwire|honeypot|distinct probe/i;
+function visitorTokens(request) {
+  const cf = request.cf || {}, h = request.headers, ua = (h.get("user-agent") || "").toLowerCase();
+  const family = !ua ? "none" : /curl|wget|libwww/.test(ua) ? "tool" : /python|go-http|java\/|node|axios|okhttp/.test(ua) ? "library" : /bot|spider|crawl|scan/.test(ua) ? "bot"
+    : ua.includes("firefox/") ? "firefox" : /chrome\/|crios\//.test(ua) ? "chrome" : ua.includes("safari/") ? "safari" : "other";
+  return ["net:" + (Number(cf.asn) || 0), "proto:" + (cf.httpProtocol || ""), "tls:" + (cf.tlsVersion || ""), "hello:" + tlsFp(cf), "agent:" + family,
+    "language:" + (h.get("accept-language") ? 1 : 0), "fetchmeta:" + (h.get("sec-fetch-site") ? 1 : 0), "hints:" + (family === "chrome" ? (h.get("sec-ch-ua") ? 1 : 0) : "na")];
+}
+// Positive means bot-like. Null until both kinds have enough examples.
+function scoreVisitor(counts, tokens) {
+  const get = (token, label) => counts.get(label + " " + token) || 0;
+  const total = [get("#examples", 0), get("#examples", 1)];
+  if (Math.min(...total) < LS_MIN) return null;
+  return tokens.reduce((sum, t) => sum + Math.log((get(t, 1) + 1) / (total[1] + 2)) - Math.log((get(t, 0) + 1) / (total[0] + 2)), 0);
+}
+async function learnVisitor(env, request, ip, label, now = Date.now()) {
+  if (!env.DB || !isSecretText(env.COOKIE_SECRET) || request.cf?.botManagement?.verifiedBot || request.cf?.verifiedBotCategory) return false;
+  // The public app keeps no record of its legitimate visitors.
+  if (!label && new URL(request.url).hostname === "play.scotthome.xyz") return false;
+  const day = Math.floor(now / 86400000), key = await hmac(env.COOKIE_SECRET, "learn|" + day + "|" + label + "|" + (autoKey(ip) || ip));
+  // One example per source per day, and a daily ceiling, so one party cannot teach it much.
+  const fresh = await env.DB.prepare("INSERT OR IGNORE INTO ls_seen (key,label,day) SELECT ?,?,? WHERE (SELECT COUNT(*) FROM ls_seen WHERE day=? AND label=?) < ? RETURNING key")
+    .bind(key, label, day, day, label, LS_DAILY_CAP).first();
+  if (!fresh) return false;
+  const tokens = visitorTokens(request), names = ["#examples", ...tokens];
+  const { results } = await env.DB.prepare("SELECT token,label,n FROM ls_counts WHERE token IN (" + names.map(() => "?").join(",") + ")").bind(...names).all();
+  const score = scoreVisitor(new Map(results.map((r) => [r.label + " " + r.token, r.n])), tokens);
+  const learned = score === null ? names : [...names, "#tested", ...((score > 0 ? 1 : 0) === label ? [] : ["#wrong"])];
+  await env.DB.batch(learned.map((token) => env.DB.prepare("INSERT INTO ls_counts (token,label,n) VALUES (?,?,1) ON CONFLICT(token,label) DO UPDATE SET n=n+1").bind(token, label)));
+  return true;
+}
+function noteVisitor(ctx, env, request, ip, label) {
+  ctx.waitUntil(learnVisitor(env, request, ip, label).catch(() => console.error("learned score update failed")));
+}
+async function readLearned(env) {
+  const { results } = await env.DB.prepare("SELECT token,label,n FROM ls_counts WHERE token IN ('#examples','#tested','#wrong')").all();
+  const n = (token, label) => results.find((r) => r.token === token && r.label === label)?.n || 0;
+  return { needed:LS_MIN, bots:n("#examples", 1), people:n("#examples", 0), botsTested:n("#tested", 1), botsMissed:n("#wrong", 1), peopleTested:n("#tested", 0), peopleFlagged:n("#wrong", 0) };
+}
+
 // Each step is isolated: one failure never stops the others or touches request handling.
 async function runIntelligence(env, now = Date.now()) {
   if (!env.DB || !env.INTEL) return { failed:[] };
@@ -2136,6 +2310,7 @@ async function runIntelligence(env, now = Date.now()) {
   if (settings.adaptiveMode !== "off" && !settings.killSwitch) await step("proposals", () => proposePolicies(env, investigations, now));
   await step("policies", () => managePolicies(env, settings, now));
   await step("learning", () => learnFromLabels(env, now));
+  await step("learned-score", () => env.DB.prepare("DELETE FROM ls_seen WHERE day < ?").bind(Math.floor(now / 86400000) - 1).run());
   await step("status", () => env.DB.prepare("INSERT OR REPLACE INTO it_state (key,value) VALUES ('run',?)").bind(JSON.stringify({ at:now, failed })).run());
   return { failed };
 }
@@ -2157,8 +2332,9 @@ async function readIntelligence(env, now = Date.now()) {
   const newer = active ? labels.filter(l => l.created > active.created).map(labelSample) : [];
   const live = newer.length >= 10 ? evaluateModel(itParse(active.weights, []), newer) : null;
   const run = itParse(state[0]?.value, null);
+  const learned = await readLearned(env).catch(() => null);
   const ai = env.RATE ? await env.RATE.get(env.RATE.idFromName("inference-budget")).inferenceStatus().catch(() => null) : null;
-  return { available:true, settings, run, stale:!run || now - run.at > 75 * 60000,
+  return { available:true, learned, settings, run, stale:!run || now - run.at > 75 * 60000,
     investigations:investigations.map(({ facts, ...i }) => ({ ...i, facts:itParse(facts, {}) })),
     findings:findings.map(f => ({ ...f, detail:itParse(f.detail, {}) })),
     baselines:baselines.map(b => ({ ...b, learning:b.clean_hours < 48 })), policies, vulnerabilities:vulns, endpoints,
@@ -2166,7 +2342,7 @@ async function readIntelligence(env, now = Date.now()) {
       falsePositives:labels.filter(l => l.verdict === "legitimate" && l.mitigated > 0).length, falseNegatives:labels.filter(l => l.verdict === "malicious" && l.reached_origin > 0).length,
       neededPerClass:IT_MIN_LABELS, drift:live ? itParse(active.metrics, {}).accuracy - live.accuracy > 0.15 : null },
     models:models.map(({ weights, metrics, ...m }) => ({ ...m, metrics:itParse(metrics, {}) })),
-    ai:{ budget:NEURON_BUDGET, usage:ai, groqConfigured:!!env.GROQ_API_KEY, workersAiConfigured:!!env.AI } };
+    ai:{ budget:NEURON_BUDGET, usage:ai, workersAiConfigured:!!env.AI } };
 }
 
 // Operator actions. The dashboard has already checked identity and origin.
@@ -2338,9 +2514,21 @@ function intelligencePanel() {
     else for (const [key, label] of [["critical","Serious attacks"],["emerging","New activity"],["dashboard","Dashboard explanations"],["reserve","Saved for emergencies"]])
       bar(budget, label, num(u.used[key]) + " / " + num(d.ai.budget[key]), 100 * u.used[key] / d.ai.budget[key], "var(--cy)");
     const providers = actions(ai.p); providers.style.marginTop = "14px";
-    for (const [name, label, set] of [["groq","Groq",d.ai.groqConfigured],["workers-ai","Workers AI",d.ai.workersAiConfigured]]) {
+    for (const [name, label, set] of [["openrouter","OpenRouter"],["groq","Groq"],["google-ai-studio","Google"],["mistral","Mistral"],["workers-ai","Workers AI"]]) {
       const health = u && u.providers[name];
-      pill(providers, !set ? "c" : health && health.lastOk === false ? "b" : "a", label + (!set ? " not set up" : health && health.lastOk === false ? " failing" : " ready"));
+      const state = !health || health.lastOk === null ? ["c"," not used today"] : health.lastOk ? ["a"," working"] : ["b"," failing"];
+      pill(providers, state[0], label + state[1]);
+    }
+    const l = d.learned, smart = panel(last, "Learned bot score");
+    if (!l) empty(smart.p, "Unavailable.");
+    else {
+      line(smart.p, "Bots learned from", num(l.bots));
+      line(smart.p, "People learned from", num(l.people));
+      if (l.botsTested || l.peopleTested) {
+        line(smart.p, "Bots it recognised", num(l.botsTested - l.botsMissed) + " / " + num(l.botsTested));
+        line(smart.p, "People it got wrong", num(l.peopleFlagged) + " / " + num(l.peopleTested));
+      }
+      empty(smart.p, Math.min(l.bots, l.people) < l.needed ? "Starts testing after " + l.needed + " of each. Blocks nothing." : "Watching only. Blocks nothing.");
     }
     const seen = panel(last, "Pages found");
     if (!d.endpoints.length) empty(seen.p, "Nothing learned yet.");
@@ -3878,11 +4066,12 @@ async function dashboard(request, env, ctx) {
     } catch { return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
   }
   if (url.pathname.startsWith("/api/") && env.RATE && isPublicLookupIp(dashboardIp)) {
-    const apiLimit = url.pathname === "/api/abuse-report" ? 6 : url.pathname === "/api/ip" ? 20 : url.pathname === "/api/refresh" ? 3 : 120;
+    const apiLimit = url.pathname === "/api/abuse-report" ? 6 : url.pathname === "/api/ip" ? 20 : url.pathname === "/api/refresh" ? 3 : url.pathname === "/api/key-test" ? 2 : 120;
     const apiHits = await env.RATE.get(env.RATE.idFromName(dashboardIp + "|dashboard:" + url.pathname)).hit().catch(() => apiLimit + 1);
     if (apiHits > apiLimit) return Response.json({ error: "Dashboard API rate limit exceeded." }, { status: 429, headers: { "retry-after": "60", "cache-control": "no-store" } });
   }
 
+  if (url.pathname === "/api/key-test" && request.method === "POST") return Response.json(await testKeys(env), { headers:{"cache-control":"no-store"} });
   if (url.pathname === "/api/detector-pause" && request.method === "POST") {
     const body = await request.json().catch(() => null);
     if (!PRO_HOSTS.has(body?.host) || ![0,15,30].includes(body?.minutes)) return Response.json({ error:"Choose the public app and 0, 15, or 30 minutes." }, { status:400, headers:{"cache-control":"no-store"} });
@@ -4025,7 +4214,7 @@ async function dashboard(request, env, ctx) {
   if (url.pathname !== "/classic") page = (await loadDashCC(env)) || DASH;
   const healthWidget = "<script>(function dashboardHealthCard(){const panel=document.createElement(\"section\"),h=document.createElement(\"strong\"),status=document.createElement(\"p\");h.textContent=\"Threat Gateway health\";status.setAttribute(\"role\",\"status\");status.textContent=\"Checking feed and sync status…\";panel.append(h,status);panel.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px;font:inherit\";document.body.prepend(panel);const ts=(v)=>v?new Date(v).toLocaleString():\"not reported\";const item=(text)=>{const p=document.createElement(\"div\");p.textContent=text;panel.append(p)};const a=new AbortController(),tid=setTimeout(()=>a.abort(),6000);fetch(\"/api/health\",{credentials:\"same-origin\",signal:a.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json()}).then(d=>{status.textContent=\"Learning is observe-only. Candidate counts aren’t live blocks.\";item(d.feed?\"Threat feeds: \"+d.feed.live+\"/\"+d.feed.total+\" current at last refresh · \"+ts(d.feed.at)+(d.feed.stale?\" (status stale)\":\"\"):\"Threat feeds: status unavailable\");item(d.sync?\"WAF sync: \"+(d.sync.ok?\"last operation reported OK\":\"last operation failed\")+\" · \"+d.sync.items+\" entries · \"+ts(d.sync.at)+(d.sync.stale?\" (status stale)\":\"\")+(d.sync.atCapacity?\" · configured capacity reached\":\"\"):\"WAF sync: status unavailable\");item(d.learning&&d.learning.evidenceAvailable?\"Shadow candidates: \"+d.learning.ips+\" IPs, \"+d.learning.networks+\" networks · \"+ts(d.learning.at)+(d.learning.stale?\" (status stale)\":\"\"):\"Shadow candidates: managed WAF evidence unavailable\")}).catch(()=>{status.textContent=\"Health status unavailable. This does not mean there were zero events.\"}).finally(()=>clearTimeout(tid));})();</script>";
   const end = page.lastIndexOf("</body>");
-  if (end !== -1) page = page.slice(0,end) + ATTACK_INTELLIGENCE_PANEL + INTELLIGENCE_PANEL + healthWidget + "<script>(function controlsPanel(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const h=document.createElement(\"strong\");h.textContent=\"Public app protection controls\";p.append(h);const status=document.createElement(\"p\");status.setAttribute(\"role\",\"status\");status.textContent=\"Checking…\";p.append(status);document.body.prepend(p);const button=(label,n)=>{const b=document.createElement(\"button\");b.type=\"button\";b.textContent=label;b.onclick=async()=>{if(n && !confirm(\"Pause only the custom Worker scanner for the public app for 15 minutes? Cloudflare edge settings are unchanged.\"))return;try{b.disabled=true;const r=await fetch(\"/api/detector-pause\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({host:\"play.scotthome.xyz\",minutes:n})});if(!r.ok)throw Error(\"HTTP \"+r.status);const j=await r.json();status.textContent=j.resumeAt?\"Pause saved through \"+new Date(j.resumeAt).toLocaleTimeString()+\". Cloudflare edge settings are unchanged.\":\"Resume saved. Cloudflare edge settings are unchanged.\";}catch(e){status.textContent=\"Could not save: \"+e.message;}finally{b.disabled=false}};p.append(b);};fetch(\"/api/health\",{credentials:\"same-origin\"}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(j=>{const date=j.publicDetectorPausedUntil;status.textContent=(date?\"Custom scanner pause recorded until \"+new Date(date).toLocaleTimeString()+\".\":\"No custom scan pause recorded.\")+\" Edge list: \"+(j.sync?.state||\"not reported\")+\".\";if(j.lastAlert)status.textContent+=\" Last alert: \"+j.lastAlert.state+\" on \"+j.lastAlert.host+\".\";if(j.canOperate){button(\"Pause custom scanner for 15 min\",15);button(\"Resume scanner\",0);}}).catch(()=>{status.textContent=\"Control status unavailable.\"});})();</script>" + "<script>(function shadowCard(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const line=(v,tag=\"div\")=>{const n=document.createElement(tag);n.textContent=v;p.append(n);return n;};line(\"Shadow policy comparison\",\"strong\");const status=line(\"Loading…\");status.setAttribute(\"role\",\"status\");document.body.append(p);const label={\"public-play\":\"Music app\",\"machine\":\"API / webhook\",\"browser\":\"Browser pages\",\"background\":\"Background requests\",\"asset\":\"Static assets\"};const timer=new AbortController(),job=setTimeout(()=>timer.abort(),6000);fetch(\"/api/shadow-policy\",{credentials:\"same-origin\",signal:timer.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json();}).then(d=>{if(!d.available){status.textContent=\"Data unavailable. The proposed policy is not enforcing.\";return;}const rows=d.rows||[];if(!rows.length){status.textContent=\"No comparable requests recorded yet. No production decisions changed.\";return;}const n=rows.reduce((s,r)=>s+Number(r.n||0),0),diff=rows.filter(r=>r.live!==r.proposed);status.textContent=\"Latest 24 hours · Worker-scored requests only · \"+n.toLocaleString()+\" estimated observations\"+(d.capped?\" · partial\":\"\")+\". Excludes requests stopped at the edge and fast-path traffic.\";const details=document.createElement(\"details\");const summary=document.createElement(\"summary\");summary.textContent=diff.length?\"Show proposal differences\":\"No differences in the observed data\";details.append(summary);for(const r of diff.slice(0,10)){const el=document.createElement(\"div\");el.textContent=(label[r.profile]||r.profile)+\" · \"+r.live+\" → \"+r.proposed+\" · \"+r.reason.replace(/-/g,\" \")+\" · \"+Number(r.n).toLocaleString();details.append(el);}p.append(details);}).catch(()=>{status.textContent=\"Comparison unavailable; no production decisions changed.\"}).finally(()=>clearTimeout(job));})();</script>" + LAYOUT_PANEL + page.slice(end);
+  if (end !== -1) page = page.slice(0,end) + ATTACK_INTELLIGENCE_PANEL + INTELLIGENCE_PANEL + KEY_TEST_PANEL + healthWidget + "<script>(function controlsPanel(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const h=document.createElement(\"strong\");h.textContent=\"Public app protection controls\";p.append(h);const status=document.createElement(\"p\");status.setAttribute(\"role\",\"status\");status.textContent=\"Checking…\";p.append(status);document.body.prepend(p);const button=(label,n)=>{const b=document.createElement(\"button\");b.type=\"button\";b.textContent=label;b.onclick=async()=>{if(n && !confirm(\"Pause only the custom Worker scanner for the public app for 15 minutes? Cloudflare edge settings are unchanged.\"))return;try{b.disabled=true;const r=await fetch(\"/api/detector-pause\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({host:\"play.scotthome.xyz\",minutes:n})});if(!r.ok)throw Error(\"HTTP \"+r.status);const j=await r.json();status.textContent=j.resumeAt?\"Pause saved through \"+new Date(j.resumeAt).toLocaleTimeString()+\". Cloudflare edge settings are unchanged.\":\"Resume saved. Cloudflare edge settings are unchanged.\";}catch(e){status.textContent=\"Could not save: \"+e.message;}finally{b.disabled=false}};p.append(b);};fetch(\"/api/health\",{credentials:\"same-origin\"}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(j=>{const date=j.publicDetectorPausedUntil;status.textContent=(date?\"Custom scanner pause recorded until \"+new Date(date).toLocaleTimeString()+\".\":\"No custom scan pause recorded.\")+\" Edge list: \"+(j.sync?.state||\"not reported\")+\".\";if(j.lastAlert)status.textContent+=\" Last alert: \"+j.lastAlert.state+\" on \"+j.lastAlert.host+\".\";if(j.canOperate){button(\"Pause custom scanner for 15 min\",15);button(\"Resume scanner\",0);}}).catch(()=>{status.textContent=\"Control status unavailable.\"});})();</script>" + "<script>(function shadowCard(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const line=(v,tag=\"div\")=>{const n=document.createElement(tag);n.textContent=v;p.append(n);return n;};line(\"Shadow policy comparison\",\"strong\");const status=line(\"Loading…\");status.setAttribute(\"role\",\"status\");document.body.append(p);const label={\"public-play\":\"Music app\",\"machine\":\"API / webhook\",\"browser\":\"Browser pages\",\"background\":\"Background requests\",\"asset\":\"Static assets\"};const timer=new AbortController(),job=setTimeout(()=>timer.abort(),6000);fetch(\"/api/shadow-policy\",{credentials:\"same-origin\",signal:timer.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json();}).then(d=>{if(!d.available){status.textContent=\"Data unavailable. The proposed policy is not enforcing.\";return;}const rows=d.rows||[];if(!rows.length){status.textContent=\"No comparable requests recorded yet. No production decisions changed.\";return;}const n=rows.reduce((s,r)=>s+Number(r.n||0),0),diff=rows.filter(r=>r.live!==r.proposed);status.textContent=\"Latest 24 hours · Worker-scored requests only · \"+n.toLocaleString()+\" estimated observations\"+(d.capped?\" · partial\":\"\")+\". Excludes requests stopped at the edge and fast-path traffic.\";const details=document.createElement(\"details\");const summary=document.createElement(\"summary\");summary.textContent=diff.length?\"Show proposal differences\":\"No differences in the observed data\";details.append(summary);for(const r of diff.slice(0,10)){const el=document.createElement(\"div\");el.textContent=(label[r.profile]||r.profile)+\" · \"+r.live+\" → \"+r.proposed+\" · \"+r.reason.replace(/-/g,\" \")+\" · \"+Number(r.n).toLocaleString();details.append(el);}p.append(details);}).catch(()=>{status.textContent=\"Comparison unavailable; no production decisions changed.\"}).finally(()=>clearTimeout(job));})();</script>" + LAYOUT_PANEL + page.slice(end);
   return new Response(page, { headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
 }
 
@@ -4180,6 +4369,7 @@ const gateway = {
         coverage_code: "url-complete;body-unread-policy-block", hdrs: headerSnapshot(request),
         mitigationSource: "Threat Gateway · automated client blocked"
       });
+      if (suspicious) noteVisitor(ctx, env, request, ip, 1);
       cancelInspectionBody(request);
       return blockResponse(url.hostname, ip, request.headers.get("cf-ray") || "", {}, request.cf?.country);
     }
@@ -4418,6 +4608,7 @@ const gateway = {
       } catch { console.error("adaptive policy check failed"); }
     }
     trace.detectorDecision = action;
+    if (action === "block" && !isAsset && !override && !passed && !human && sc.reasons.some((r) => LS_BOT_EVIDENCE.test(String(r)))) noteVisitor(ctx, env, request, ip, 1);
     if (action === "rate-limit") {
       setOutcomes(429); record(action,429);
       return new Response("Too many requests. Retry in 60 seconds.", { status:429, headers:{"retry-after":"60","cache-control":"no-store"} });
@@ -4465,7 +4656,7 @@ const gateway = {
   },
 };
 export default gateway;
-export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, trainModel, normalizeSettings, activePolicies };
+export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }
@@ -4520,7 +4711,7 @@ export class RateLimiter extends DurableObject {
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("inference-v1"), state=old?.day===day?old:{day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};
       const bucket = state.used[category]+cost <= NEURON_BUDGET[category] ? category : category==="critical" && state.used.reserve+cost <= NEURON_BUDGET.reserve ? "reserve" : null;
-      if (!bucket) return false;
+      if (!bucket || Object.values(state.used).reduce((n,v)=>n+v,0)+cost > NEURON_DAILY_CAP) return false;
       state.used[bucket]+=cost;
       await txn.put("inference-v1",state);
       return true;
@@ -4529,7 +4720,7 @@ export class RateLimiter extends DurableObject {
   async reserveProvider(name, limit) { return this.updateProvider(name, p => p.calls < limit && ++p.calls > 0); }
   async recordProvider(name, ok) { return this.updateProvider(name, p => { p.lastOk=ok===true; p.at=Date.now(); if (!ok) p.failures++; return true; }); }
   async updateProvider(name, change) {
-    if (!["groq","workers-ai"].includes(name)) return false;
+    if (name !== "workers-ai" && !STORED_PROVIDERS.some((p) => p.name === name)) return false;
     const day=new Date().toISOString().slice(0,10);
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("inference-v1"), state=old?.day===day?old:{day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};

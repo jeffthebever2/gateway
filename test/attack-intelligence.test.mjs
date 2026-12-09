@@ -9,6 +9,9 @@ const event = (offset, path, extra = {}) => ({
   reasons: 'threat:probe path +45', ...extra,
 });
 
+// AI calls need a budget counter; this one always has room.
+const RATE = { idFromName: (n) => n, get: () => ({ reserveInference: async () => true }) };
+
 test('classifies evidence without calling a generic probe a known vulnerability', () => {
   assert.equal(classifyAttackEvent(event(0, 'GET /.env')).type, 'secret-file probe');
   assert.equal(classifyAttackEvent(event(0, 'GET /wp-admin/')).type, 'software probing');
@@ -58,7 +61,7 @@ test('does not infer attempts from benign traffic or count a weighted sample as 
 test('AI receives bounded incident facts without attacker paths, IPs or request text', async () => {
   const incident = summarizeAttackIncidents([event(-1000,'GET /.env', { ip:'203.0.113.7' })], { now }).incidents[0];
   let input;
-  const env = { AI:{ async run(_model, args) { input = JSON.stringify(args); return {response:'A secret-file probe was blocked.'}; } } };
+  const env = { RATE, AI:{ async run(_model, args) { input = JSON.stringify(args); return {response:'A secret-file probe was blocked.'}; } } };
   const answer = await explainAttackIncident(env,incident);
   assert.equal(answer.source,'Workers AI');
   assert.doesNotMatch(input,/\.env|203\.0\.113\.7|samplePaths/);
@@ -68,7 +71,7 @@ test('AI receives bounded incident facts without attacker paths, IPs or request 
 
 test('incident analyst rejects a claim that local blocks received no HTTP response', async () => {
   const incident = summarizeAttackIncidents([event(-1000,'GET /.env')], { now }).incidents[0];
-  const env = { AI:{ async run() { return {response:'The blocked request did not receive an HTTP response.'}; } } };
+  const env = { RATE, AI:{ async run() { return {response:'The blocked request did not receive an HTTP response.'}; } } };
   const answer = await explainAttackIncident(env,incident);
   assert.equal(answer.source,'recorded signals');
   assert.match(answer.text,/do not establish intent or a successful exploit/);

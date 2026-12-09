@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateThreatMemory, runIntelligence, readIntelligence, intelligenceAction, scoreHour, detectPatterns, matchAdaptivePolicy,
-  redactForInference, investigateWithAI, trainModel, normalizeSettings, RateLimiter } from '../src/worker.js';
+  redactForInference, investigateWithAI, testKeys, trainModel, normalizeSettings, RateLimiter,
+  learnVisitor, readLearned, visitorTokens } from '../src/worker.js';
 
 const HOUR = 3600e3, DAY = 86400e3, now = Math.floor(Date.now() / HOUR) * HOUR + 60000;
 
@@ -71,13 +72,40 @@ test('redacts before inference and keeps budgets with a reserve for critical wor
   assert.equal(await gate.reserveInference('reserve', 100), false);
 });
 
-test('falls back from Groq to Workers AI to recorded facts', async (t) => {
+test('tries stored-key providers in order, then Workers AI, then recorded facts', async () => {
   const { RATE } = limiter();
-  t.mock.method(globalThis, 'fetch', async () => new Response('no', { status:500 }));
-  const env = { RATE, GROQ_API_KEY:'test', AI:{ run: async () => ({ response:'from workers' }) } };
+  const asked = [];
+  let working = 'mistral';
+  const env = { RATE, AI:{
+    run: async () => ({ response:'from workers' }),
+    gateway: (id) => ({ run: async ({ provider, headers }) => {
+      asked.push(provider);
+      assert.equal(id, 'default');
+      assert.deepEqual(Object.keys(headers), ['content-type']);
+      return provider === working ? Response.json({ choices:[{ message:{ content:'from stored' } }] }) : new Response('no', { status:404 });
+    } }) } };
+  assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from stored', source:'Mistral' });
+  assert.deepEqual(asked, ['openrouter', 'groq', 'google-ai-studio', 'mistral']);
+  working = '';
   assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from workers', source:'Workers AI' });
   env.AI.run = async () => { throw new Error('down'); };
   assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'plain', source:'recorded signals' });
+});
+
+test('key check reports status and limits without ever returning a key', async (t) => {
+  const { RATE } = limiter();
+  t.mock.method(globalThis, 'fetch', async () => new Response('{"errors":[{"message":"bad"}]}', { status:401 }));
+  const env = { RATE, ABUSEIPDB_KEY:'super-secret-value', AI:{ run: async () => ({ response:'OK' }),
+    gateway: () => ({ run: async ({ provider }) => provider === 'groq'
+      ? new Response('{}', { headers:{ 'x-ratelimit-limit-requests':'1000' } })
+      : new Response('Incorrect API key provided: sk-abc123456789', { status:401 }) }) } };
+  const { results } = await testKeys(env);
+  const by = Object.fromEntries(results.map((r) => [r.name, r]));
+  assert.deepEqual([by.Groq.ok, by.Groq.limits], [true, ['ratelimit-limit-requests: 1000']]);
+  assert.equal(by.Mistral.ok, false);
+  assert.equal(by.AbuseIPDB.ok, false);
+  assert.equal(by.ThreatFox.detail, 'not set up');
+  assert.ok(!/super-secret|sk-abc/.test(JSON.stringify(results)));
 });
 
 test('settings default to safe values', () => {
@@ -156,4 +184,46 @@ test('request path: an active policy blocks its own target and leaves other path
   const untouched = await visit('/other');
   assert.notEqual(untouched, 403);
   assert.equal(await visit('/targeted'), 403);
+});
+
+const client = (cf, headers, host = 'audit.example') => Object.assign(new Request('https://' + host + '/', { headers }), { cf });
+const browser = () => client({ asn:7922, httpProtocol:'HTTP/2', tlsVersion:'TLSv1.3' }, { 'user-agent':'Mozilla/5.0 Chrome/140.0', 'accept-language':'en', 'sec-fetch-site':'same-origin', 'sec-ch-ua':'x' });
+const scanner = () => client({ asn:64500, httpProtocol:'HTTP/1.1', tlsVersion:'TLSv1.2' }, { 'user-agent':'curl/8' });
+
+test('learned score guesses before learning, counts a source once and keeps no identities', async () => {
+  const { env, db, one } = d1();
+  env.COOKIE_SECRET = 'k'.repeat(40);
+  for (let i = 0; i < 55; i++) {
+    assert.equal(await learnVisitor(env, scanner(), '203.0.113.' + i, 1, now), true);
+    await learnVisitor(env, browser(), '198.51.100.' + i, 0, now);
+  }
+  assert.equal(await learnVisitor(env, scanner(), '203.0.113.1', 1, now), false);
+  const r = await readLearned(env);
+  assert.deepEqual([r.bots, r.people, r.botsMissed, r.peopleFlagged], [55, 55, 0, 0]);
+  assert.ok(r.botsTested > 0 && r.peopleTested > 0);
+  assert.doesNotMatch(JSON.stringify([db.prepare('SELECT * FROM ls_seen').all(), db.prepare('SELECT * FROM ls_counts').all()]), /203\.0\.113|198\.51\.100|Mozilla/);
+  assert.equal(one('SELECT COUNT(*) AS n FROM ls_seen').n, 110);
+});
+
+test('learned score skips verified crawlers, public-app visitors and runs without a secret', async () => {
+  const { env } = d1();
+  assert.equal(await learnVisitor(env, scanner(), '203.0.113.9', 1, now), false);
+  env.COOKIE_SECRET = 'k'.repeat(40);
+  assert.equal(await learnVisitor(env, client({ verifiedBotCategory:'Search' }, {}), '203.0.113.9', 1, now), false);
+  assert.equal(await learnVisitor(env, client({}, {}, 'play.scotthome.xyz'), '203.0.113.9', 0, now), false);
+  assert.ok(!visitorTokens(client({}, {})).some((t) => t.startsWith('path')));
+});
+
+test('request path: a blocked probe becomes one bot example', async (t) => {
+  const { default: gateway } = await import('../src/worker.js');
+  t.mock.method(globalThis, 'fetch', async () => new Response('origin'));
+  const { env } = d1();
+  const INTEL = { get: async (k) => k === 'config:trap-hosts' ? [] : null, put: async () => {}, list: async () => ({ keys:[] }), delete: async () => {} };
+  const request = new Request('https://scotthome.xyz/.env', { headers:{ 'user-agent':'curl/8', 'cf-connecting-ip':'203.0.113.50' } });
+  Object.defineProperty(request, 'cf', { value:{ colo:'ORD', asn:64500, httpProtocol:'HTTP/1.1' } });
+  const waiting = [];
+  const response = await gateway.fetch(request, { DB:env.DB, INTEL, REQ:{ writeDataPoint: (p) => process.env.DBG && console.log(JSON.stringify(p.blobs)) }, COOKIE_SECRET:'k'.repeat(40), DASH_HOST:'gw.example' }, { waitUntil:(p) => waiting.push(p), passThroughOnException() {} });
+  await Promise.allSettled(waiting);
+  assert.equal(response.status, 403);
+  assert.equal((await readLearned(env)).bots, 1);
 });

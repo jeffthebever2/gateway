@@ -148,7 +148,7 @@ Runs on the 30-minute schedule after threat memory, outside request handling. Ta
 | --- | --- |
 | Baselines | Hourly per-host counts, median/MAD anomaly score after 48 clean hours, separate exploit score. Anomalous hours are excluded from later baselines. |
 | Patterns | Distributed, low-and-slow, probe-then-attack sequences, suspicious requests that got an origin success, unexpected methods. |
-| AI | Groq if `GROQ_API_KEY` is set (`GROQ_MODEL` optional), then Workers AI, then recorded facts. Only categories and counts are sent for campaign summaries. |
+| AI | Campaign summaries try OpenRouter (free models only), Groq, Google and Mistral with the keys stored on the `default` AI Gateway, then Workers AI, then recorded facts. Protection → Technical details has a key check that tries each configured key. Only categories, counts and technology names are sent. |
 | Hunting | Campaign objective, heuristic risk and confidence, reinvestigation only on material change, optional text alerts. |
 | Defenses | Temporary per-host rate limit or block of one address or path, replayed against 7 days of events, then shadow. |
 | Intelligence | Observed endpoints, CISA KEV and EPSS for technologies the operator lists. |
@@ -168,3 +168,6 @@ Runs on the 30-minute schedule after threat memory, outside request handling. Ta
 - Neuron figures are fixed over-estimates (100 per call) for this Worker only. Other Workers AI use on the account is not counted.
 - Escalation risk and objectives are heuristics, not forecasts.
 
+### Learned bot score (watch-only)
+
+Learns what bot clients look like compared with people, from outcomes the gateway is sure of: probe or trap blocks (bot) and solved Turnstile checks (person). Each example is guessed before it is learned, so the dashboard shows an honest hit rate under Protection → More. It stores counts of client traits plus a keyed hash per source for at most two days. It blocks nothing, and testing starts after 50 examples of each kind.
