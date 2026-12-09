@@ -2333,7 +2333,20 @@ async function readIntelligence(env, now = Date.now()) {
   const run = itParse(state[0]?.value, null);
   const learned = await readLearned(env).catch(() => null);
   const ai = env.RATE ? await env.RATE.get(env.RATE.idFromName("inference-budget")).inferenceStatus().catch(() => null) : null;
-  return { available:true, learned, settings, run, stale:!run || now - run.at > 75 * 60000,
+  const mem = await env.DB.prepare("SELECT (SELECT value FROM tm_state WHERE key='cursor') AS c, (SELECT MAX(rowid) FROM events) AS n").first().catch(() => null);
+  const backlog = mem ? (Number(mem.c) > Number(mem.n) ? 0 : Math.max(0, (Number(mem.n) || 0) - (Number(mem.c) || 0))) : null;
+  const seen = ai?.providers ? Object.entries(ai.providers).filter(([, p]) => p.lastOk === true).map(([n]) => n) : [];
+  const textsReady = !!(env.SENDBLUE_API_KEY_ID && env.SENDBLUE_API_SECRET && env.SENDBLUE_ALERT_TO);
+  const readiness = [
+    { name:"Mode", state:settings.adaptiveMode === "off" ? "wait" : "ok", detail:settings.adaptiveMode === "shadow" ? "Practice: it proposes and tests blocks but stops nothing." : settings.adaptiveMode === "enforce" ? "On: approved blocks are live." : "Off: nothing is proposed." },
+    { name:"Going live", state:"ok", detail:settings.autoActivate ? "It may start tested blocks by itself." : "Nothing goes live without your OK." },
+    { name:"Texts", state:settings.alerts && !textsReady ? "bad" : settings.alerts ? "ok" : "wait", detail:settings.alerts ? (textsReady ? "You get a text for serious attack groups, once a day each." : "Texts are on but the text service is not set up.") : "Texts are off." },
+    { name:"AI helpers", state:!env.AI?.gateway ? "bad" : seen.length ? "ok" : "wait", detail:seen.length ? "Answered today: " + seen.join(", ") : "None has answered yet today. Use Test all keys in Technical details." },
+    { name:"Catching up", state:backlog === null ? "wait" : backlog < 200 ? "ok" : "wait", detail:backlog === null ? "Unknown." : backlog < 200 ? "Reading records as they arrive." : backlog.toLocaleString("en-US") + " older records still to read." },
+    { name:"Checks running", state:!run ? "wait" : now - run.at > 75 * 60000 || run.failed.length ? "bad" : "ok", detail:!run ? "Not run yet." : run.failed.length ? "Failed: " + run.failed.join(", ") : "Last ran " + Math.round((now - run.at) / 60000) + " min ago." },
+    { name:"Your feedback", state:Math.min(labels.filter(l => l.verdict === "malicious").length, labels.filter(l => l.verdict === "legitimate").length) >= IT_MIN_LABELS ? "ok" : "wait", detail:"Mark " + IT_MIN_LABELS + " attack groups as attack and " + IT_MIN_LABELS + " as not an attack to train the helper model." },
+    { name:"Normal traffic", state:baselines.length && baselines.every(b => b.clean_hours >= 48) ? "ok" : "wait", detail:baselines.some(b => b.clean_hours < 48) ? "Still learning what normal looks like (48 clean hours per site)." : "Learned." }];
+  return { available:true, learned, settings, run, readiness, stale:!run || now - run.at > 75 * 60000,
     investigations:investigations.map(({ facts, ...i }) => ({ ...i, facts:itParse(facts, {}) })),
     findings:findings.map(f => ({ ...f, detail:itParse(f.detail, {}) })),
     baselines:baselines.map(b => ({ ...b, learning:b.clean_hours < 48 })), policies, vulnerabilities:vulns, endpoints,
@@ -2437,6 +2450,9 @@ function intelligencePanel() {
     toggle("alerts", "Text me about big attacks");
     button(bars, s.killSwitch ? "Turn protection back on" : "Emergency stop", { op:"settings", settings:{ killSwitch:!s.killSwitch } }, null, s.killSwitch ? "" : "pri").style.marginLeft = "auto";
 
+    const ready = panel(root, "Ready check", "What the system is waiting on before it can do more.");
+    ready.p.style.marginTop = "16px";
+    for (const r of d.readiness || []) line(ready.p, r.name, r.state === "ok" ? "Ready" : r.state === "bad" ? "Fix" : "Waiting", r.detail);
     const g2 = el(root, "div", "g2", null, "margin-top:16px");
     const camps = panel(g2, "Attack groups");
     if (!d.investigations.length) empty(camps.p, "No attack groups right now.");
@@ -4648,7 +4664,8 @@ const gateway = {
       await syncWafList(env).catch((e) => console.error("waf sync failed", e && e.message));
       try { const cf = await cloudflareForensics(env, "24h"); await persistCloudflareSnapshot(env, cf); }
       catch (e) { console.error("snapshot failed", e && e.message); }
-      await updateThreatMemory(env).catch((e) => console.error("threat memory failed", e && e.message));
+      // Catch up on a backlog faster: a few batches per run, stopping as soon as one is short.
+      for (let i = 0; i < 6; i++) { const r = await updateThreatMemory(env).catch((e) => { console.error("threat memory failed", e && e.message); return null; }); if (!r || !r.backlog) break; }
       await runIntelligence(env).catch((e) => console.error("intelligence failed", e && e.message));
       if (env.DB) await env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(Date.now() - 7 * 86400e3).run();
     })());
