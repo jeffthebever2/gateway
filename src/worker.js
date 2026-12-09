@@ -1946,7 +1946,7 @@ function redactForInference(text) {
 // Providers whose keys are stored on the AI Gateway (alias "default"), tried in order with a daily call limit each.
 const AI_GATEWAY_ID = "default";
 const STORED_PROVIDERS = Object.freeze([
-  { name:"openrouter", label:"OpenRouter", endpoint:"v1/chat/completions", model:"openrouter/free", limit:40 },
+  { name:"openrouter", label:"OpenRouter", endpoint:"v1/chat/completions", model:"openrouter/free", limit:800 },
   { name:"groq", label:"Groq", endpoint:"chat/completions", model:"openai/gpt-oss-120b", limit:200, extra:{ reasoning_effort:"low" } },
   { name:"google-ai-studio", label:"Google", endpoint:"v1beta/openai/chat/completions", model:"gemini-3.6-flash", limit:20 },
 ]);
