@@ -2017,6 +2017,7 @@ async function testKeys(env) {
     ...STORED_PROVIDERS.map((p) => ({ name:p.label, provider:p.name, limit:p.limit, set:!!env.AI?.gateway,
       run:stored(p.name, p.endpoint, { model:p.model, messages:ping, max_tokens:200, ...p.extra }) })),
     { name:"Hugging Face", set:!!env.AI?.gateway, run:stored("huggingface", "distilbert/distilbert-base-uncased-finetuned-sst-2-english", { inputs:"OK" }) },
+    { name:"Jev (TypeSafe)", set:!!env.AI?.run, run:async () => { const r = await env.AI.run("typesafe/jev", { state:"A visitor requested /.env and /wp-login.php 40 times in a minute.", questions:{ attack:{ type:"noul", instructions:"Is this an attack?", criteria:{ true:"Probing", false:"Normal" } } } }, { gateway:{ id:AI_GATEWAY_ID } }); const v = Number((r?.answers || r?.result?.answers)?.attack?.noul); return Number.isFinite(v) ? { ok:true, detail:"answered (attack " + Math.round(v * 100) + "%)", limits:["billed per token on the stored key"] } : { ok:false, detail:"no answer", limits:[] }; } },
     { name:"Workers AI", set:!!env.AI, run:async () => { await meteredAI(env, "dashboard", { messages:ping, max_tokens:5 }); return { ok:true, detail:"answered", limits:["9,000 neurons a day (gateway cap)"] }; } },
     { name:"AbuseIPDB", set:!!env.ABUSEIPDB_KEY, run:async () => checkResponse(await get("https://api.abuseipdb.com/api/v2/check?ipAddress=8.8.8.8", { headers:{ Key:env.ABUSEIPDB_KEY, Accept:"application/json" } })) },
     { name:"ThreatFox", set:!!env.THREATFOX_AUTH_KEY, run:async () => checkResponse(await get("https://threatfox-api.abuse.ch/api/v1/", { method:"POST", headers:{ "content-type":"application/json", "Auth-Key":env.THREATFOX_AUTH_KEY }, body:JSON.stringify({ query:"search_ioc", search_term:"8.8.8.8" }) }),
@@ -2065,6 +2066,29 @@ const KEY_TEST_PANEL = "<script>(" + function keyTest() {
   home.append(box);
 } + ")();</" + "script>";
 
+// Second opinion from TypeSafe Jev (a classifier, key stored on the AI Gateway). Practice only: it labels and checks the
+// written summary, and never changes a decision. Costs about $0.04 per million input tokens.
+async function jevCheck(env, facts, summary) {
+  const gate = env.RATE?.get(env.RATE.idFromName("inference-budget"));
+  if (!env.AI?.run || !gate || !await gate.reserveProvider("jev", 300).catch(() => false)) return null;
+  let out = null, timer;
+  try {
+    const call = env.AI.run("typesafe/jev", {
+      state:{ facts:redactForInference(JSON.stringify(facts)), summary:String(summary).slice(0, 800) },
+      questions:{
+        attack:{ type:"noul", instructions:"Do the facts describe an attack on a website, such as probing for secrets, exploits, login guessing or scanning for weak software?",
+          criteria:{ true:"Repeated probing, exploit attempts or scanning for vulnerable software", false:"Ordinary visitors, search engines or a normal integration" } },
+        faithful:{ type:"noul", instructions:"Does the summary say only what the facts support? It must not claim intent, who is behind it, a vulnerability, or a successful break-in unless the facts show it.",
+          criteria:{ true:"Every claim in the summary matches the facts", false:"The summary adds or exaggerates something" } } } },
+      { gateway:{ id:AI_GATEWAY_ID } });
+    const r = await Promise.race([call, new Promise((_, no) => { timer = setTimeout(() => no(new Error("timeout")), 8000); })]);
+    const a = r?.answers || r?.result?.answers, p = (q) => { const v = Number(a?.[q]?.noul); return Number.isFinite(v) ? Math.round(Math.max(0, Math.min(1, v)) * 100) / 100 : null; };
+    if (p("attack") !== null && p("faithful") !== null) out = { attack:p("attack"), faithful:p("faithful") };
+  } catch {} finally { clearTimeout(timer); }
+  await gate.recordProvider("jev", !!out).catch(() => {});
+  return out;
+}
+
 /* Phase 4: investigate campaigns, not single addresses. */
 function assessCampaign(c, stages, relevant = [], now = Date.now()) {
   const types = [...new Set(stages.map(s => s.type))], hosts = [...new Set(stages.map(s => s.host))];
@@ -2101,7 +2125,16 @@ async function huntThreats(env, settings, now) {
     const fallback = `${many(c.requests, "suspicious request", "suspicious requests")} from ${many(c.sources, "address", "addresses")} on ${many(a.facts.hosts, "site", "sites")}. ${a.facts.originContacted ? many(a.facts.originContacted, "request", "requests") + " got through to your site." : "None got through to your site."}`;
     let summary = old && !changed ? { text:old.summary, source:old.source } : { text:fallback, source:"recorded signals" };
     const wantsAI = changed && settings.aiEnabled && a.risk >= 40, deferred = wantsAI && calls >= 5;
-    if (wantsAI && !deferred) { calls++; summary = await investigateWithAI(env, a.risk >= 70 ? "critical" : "emerging", { objective:a.objective, ...a.facts, model:undefined }, fallback); }
+    if (wantsAI && !deferred) {
+      calls++; summary = await investigateWithAI(env, a.risk >= 70 ? "critical" : "emerging", { objective:a.objective, ...a.facts, model:undefined }, fallback);
+      const jev = await jevCheck(env, { objective:a.objective, ...a.facts, model:undefined }, summary.text);
+      if (jev) {
+        // A summary the checker thinks is not supported by the facts is replaced with the plain recorded facts.
+        if (jev.faithful < 0.5 && summary.source !== "recorded signals") { jev.replaced = true; summary = { text:fallback, source:"recorded signals" }; }
+        jev.disagree = (a.risk >= 70 && jev.attack < 0.3) || (a.risk < 40 && jev.attack > 0.7);
+        a.facts.jev = jev;
+      }
+    }
     let alerted = Number(old?.alerted) || 0;
     if (settings.alerts && a.risk >= 70 && now - alerted > IT_DAY && env.RATE) {
       const gate = env.RATE.get(env.RATE.idFromName("alerts:global"));
@@ -2464,7 +2497,7 @@ function intelligencePanel() {
         const row = el(table, "tr");
         const risk = el(row, "td"); pill(risk, tone(c.risk), c.risk >= 70 ? "High" : c.risk >= 40 ? "Medium" : "Low").title = "Rated " + c.risk + " out of 100"; el(risk, "div", "ps", c.confidence >= 60 ? "Fairly sure" : "Not sure yet").title = c.confidence + " out of 100";
         const what = el(row, "td", null, null, "overflow-wrap:anywhere"); el(what, "div", null, goals[c.objective] || c.objective, "font-weight:600"); el(what, "div", "ps", c.summary);
-        el(what, "div", "ps", (c.facts.techniques || []).map((t) => tried[t] || t).join(", ") + (c.source === "recorded signals" ? "" : " · explained by AI") + (c.facts.model ? " · learned model: " + c.facts.model.malicious + "% likely an attack" : ""), "color:var(--dim)");
+        el(what, "div", "ps", (c.facts.techniques || []).map((t) => tried[t] || t).join(", ") + (c.source === "recorded signals" ? "" : " · explained by AI") + (c.facts.model ? " · learned model: " + c.facts.model.malicious + "% likely an attack" : "") + (c.facts.jev ? " · AI check: " + Math.round(100 * c.facts.jev.attack) + "% likely an attack" + (c.facts.jev.disagree ? " (disagrees with the rating, please review)" : "") + (c.facts.jev.replaced ? " · AI wording replaced" : "") : ""), "color:var(--dim)");
         el(row, "td", "ps", when(c.last_seen));
         const review = el(row, "td");
         if (c.verdict) pill(review, c.verdict === "malicious" ? "b" : "a", c.verdict === "malicious" ? "Yes, an attack" : "No, normal");
@@ -4672,7 +4705,7 @@ const gateway = {
   },
 };
 export default gateway;
-export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
+export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, jevCheck, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }
@@ -4736,7 +4769,7 @@ export class RateLimiter extends DurableObject {
   async reserveProvider(name, limit) { return this.updateProvider(name, p => p.calls < limit && ++p.calls > 0); }
   async recordProvider(name, ok) { return this.updateProvider(name, p => { p.lastOk=ok===true; p.at=Date.now(); if (!ok) p.failures++; return true; }); }
   async updateProvider(name, change) {
-    if (name !== "workers-ai" && !STORED_PROVIDERS.some((p) => p.name === name)) return false;
+    if (name !== "workers-ai" && name !== "jev" && !STORED_PROVIDERS.some((p) => p.name === name)) return false;
     const day=new Date().toISOString().slice(0,10);
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("inference-v1"), state=old?.day===day?old:{day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};
