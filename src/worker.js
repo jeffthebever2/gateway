@@ -591,6 +591,7 @@ async function humanBeacon(request, env, ip, ctx) {
       return new Response(null, { status: 403, headers });
     }
   }
+  noteVisitor(ctx, env, request, ip, 0);
   const exp = Date.now() + HUMAN_TTL * 1000;
   const bind = await humanBinding(env, request, ip);
   const sig = await hmac(env.COOKIE_SECRET, "human|" + exp + "|" + bind);
@@ -1140,6 +1141,7 @@ async function verify(request, env, ip, ctx) {
   if (!j) return new Response("Verification unavailable. Reload the previous page to retry.", { status: 503, headers: noStore });
   if (!turnstileMatches(j, request, "gw_challenge")) return new Response(null, { status: 303, headers: { ...noStore, location: ret } });
   const pass = await makePass(env, ip);
+  noteVisitor(ctx, env, request, ip, 0);
   const cf = request.cf || {};
   logEvent(ctx, env, { ts: Date.now(), ip, country: cf.country || "", asn: cf.asn || 0, asorg: cf.asOrganization || "", host: new URL(request.url).hostname, path: ret.slice(0, 200), ua: (request.headers.get("user-agent") || "").slice(0, 200), score: 0, action: "verified", reasons: "turnstile solved", weight: 1, ...cfIntel(request), mitigationSource: "Cloudflare Turnstile · verified" });
   return new Response(null, { status: 303, headers: { ...noStore, location: ret, "set-cookie": `gw_pass=${pass}; Path=/; Max-Age=${PASS_HOURS * 3600}; Secure; HttpOnly; SameSite=Lax` } });
@@ -2251,6 +2253,51 @@ async function labelCampaign(env, id, verdict, now = Date.now()) {
   return true;
 }
 
+/* ---------- Learned bot score (watch-only) ----------
+   Naive Bayes over how a client presents itself. Labels come from behaviour the gateway is sure of
+   (probes and traps = bot, a solved Turnstile = person). Paths are never features, so it can recognise a
+   scanner's client before it probes. Each example is guessed before it is learned. It never decides anything. */
+const LS_MIN = 50, LS_DAILY_CAP = 500;
+const LS_BOT_EVIDENCE = /probe path|exploit-like|trap host|tripwire|honeypot|distinct probe/i;
+function visitorTokens(request) {
+  const cf = request.cf || {}, h = request.headers, ua = (h.get("user-agent") || "").toLowerCase();
+  const family = !ua ? "none" : /curl|wget|libwww/.test(ua) ? "tool" : /python|go-http|java\/|node|axios|okhttp/.test(ua) ? "library" : /bot|spider|crawl|scan/.test(ua) ? "bot"
+    : ua.includes("firefox/") ? "firefox" : /chrome\/|crios\//.test(ua) ? "chrome" : ua.includes("safari/") ? "safari" : "other";
+  return ["net:" + (Number(cf.asn) || 0), "proto:" + (cf.httpProtocol || ""), "tls:" + (cf.tlsVersion || ""), "hello:" + tlsFp(cf), "agent:" + family,
+    "language:" + (h.get("accept-language") ? 1 : 0), "fetchmeta:" + (h.get("sec-fetch-site") ? 1 : 0), "hints:" + (family === "chrome" ? (h.get("sec-ch-ua") ? 1 : 0) : "na")];
+}
+// Positive means bot-like. Null until both kinds have enough examples.
+function scoreVisitor(counts, tokens) {
+  const get = (token, label) => counts.get(label + " " + token) || 0;
+  const total = [get("#examples", 0), get("#examples", 1)];
+  if (Math.min(...total) < LS_MIN) return null;
+  return tokens.reduce((sum, t) => sum + Math.log((get(t, 1) + 1) / (total[1] + 2)) - Math.log((get(t, 0) + 1) / (total[0] + 2)), 0);
+}
+async function learnVisitor(env, request, ip, label, now = Date.now()) {
+  if (!env.DB || !isSecretText(env.COOKIE_SECRET) || request.cf?.botManagement?.verifiedBot || request.cf?.verifiedBotCategory) return false;
+  // The public app keeps no record of its legitimate visitors.
+  if (!label && new URL(request.url).hostname === "play.scotthome.xyz") return false;
+  const day = Math.floor(now / 86400000), key = await hmac(env.COOKIE_SECRET, "learn|" + day + "|" + label + "|" + (autoKey(ip) || ip));
+  // One example per source per day, and a daily ceiling, so one party cannot teach it much.
+  const fresh = await env.DB.prepare("INSERT OR IGNORE INTO ls_seen (key,label,day) SELECT ?,?,? WHERE (SELECT COUNT(*) FROM ls_seen WHERE day=? AND label=?) < ? RETURNING key")
+    .bind(key, label, day, day, label, LS_DAILY_CAP).first();
+  if (!fresh) return false;
+  const tokens = visitorTokens(request), names = ["#examples", ...tokens];
+  const { results } = await env.DB.prepare("SELECT token,label,n FROM ls_counts WHERE token IN (" + names.map(() => "?").join(",") + ")").bind(...names).all();
+  const score = scoreVisitor(new Map(results.map((r) => [r.label + " " + r.token, r.n])), tokens);
+  const learned = score === null ? names : [...names, "#tested", ...((score > 0 ? 1 : 0) === label ? [] : ["#wrong"])];
+  await env.DB.batch(learned.map((token) => env.DB.prepare("INSERT INTO ls_counts (token,label,n) VALUES (?,?,1) ON CONFLICT(token,label) DO UPDATE SET n=n+1").bind(token, label)));
+  return true;
+}
+function noteVisitor(ctx, env, request, ip, label) {
+  ctx.waitUntil(learnVisitor(env, request, ip, label).catch(() => console.error("learned score update failed")));
+}
+async function readLearned(env) {
+  const { results } = await env.DB.prepare("SELECT token,label,n FROM ls_counts WHERE token IN ('#examples','#tested','#wrong')").all();
+  const n = (token, label) => results.find((r) => r.token === token && r.label === label)?.n || 0;
+  return { needed:LS_MIN, bots:n("#examples", 1), people:n("#examples", 0), botsTested:n("#tested", 1), botsMissed:n("#wrong", 1), peopleTested:n("#tested", 0), peopleFlagged:n("#wrong", 0) };
+}
+
 // Each step is isolated: one failure never stops the others or touches request handling.
 async function runIntelligence(env, now = Date.now()) {
   if (!env.DB || !env.INTEL) return { failed:[] };
@@ -2263,6 +2310,7 @@ async function runIntelligence(env, now = Date.now()) {
   if (settings.adaptiveMode !== "off" && !settings.killSwitch) await step("proposals", () => proposePolicies(env, investigations, now));
   await step("policies", () => managePolicies(env, settings, now));
   await step("learning", () => learnFromLabels(env, now));
+  await step("learned-score", () => env.DB.prepare("DELETE FROM ls_seen WHERE day < ?").bind(Math.floor(now / 86400000) - 1).run());
   await step("status", () => env.DB.prepare("INSERT OR REPLACE INTO it_state (key,value) VALUES ('run',?)").bind(JSON.stringify({ at:now, failed })).run());
   return { failed };
 }
@@ -2284,8 +2332,9 @@ async function readIntelligence(env, now = Date.now()) {
   const newer = active ? labels.filter(l => l.created > active.created).map(labelSample) : [];
   const live = newer.length >= 10 ? evaluateModel(itParse(active.weights, []), newer) : null;
   const run = itParse(state[0]?.value, null);
+  const learned = await readLearned(env).catch(() => null);
   const ai = env.RATE ? await env.RATE.get(env.RATE.idFromName("inference-budget")).inferenceStatus().catch(() => null) : null;
-  return { available:true, settings, run, stale:!run || now - run.at > 75 * 60000,
+  return { available:true, learned, settings, run, stale:!run || now - run.at > 75 * 60000,
     investigations:investigations.map(({ facts, ...i }) => ({ ...i, facts:itParse(facts, {}) })),
     findings:findings.map(f => ({ ...f, detail:itParse(f.detail, {}) })),
     baselines:baselines.map(b => ({ ...b, learning:b.clean_hours < 48 })), policies, vulnerabilities:vulns, endpoints,
@@ -2469,6 +2518,17 @@ function intelligencePanel() {
       const health = u && u.providers[name];
       const state = !health || health.lastOk === null ? ["c"," not used today"] : health.lastOk ? ["a"," working"] : ["b"," failing"];
       pill(providers, state[0], label + state[1]);
+    }
+    const l = d.learned, smart = panel(last, "Learned bot score");
+    if (!l) empty(smart.p, "Unavailable.");
+    else {
+      line(smart.p, "Bots learned from", num(l.bots));
+      line(smart.p, "People learned from", num(l.people));
+      if (l.botsTested || l.peopleTested) {
+        line(smart.p, "Bots it recognised", num(l.botsTested - l.botsMissed) + " / " + num(l.botsTested));
+        line(smart.p, "People it got wrong", num(l.peopleFlagged) + " / " + num(l.peopleTested));
+      }
+      empty(smart.p, Math.min(l.bots, l.people) < l.needed ? "Starts testing after " + l.needed + " of each. Blocks nothing." : "Watching only. Blocks nothing.");
     }
     const seen = panel(last, "Pages found");
     if (!d.endpoints.length) empty(seen.p, "Nothing learned yet.");
@@ -4309,6 +4369,7 @@ const gateway = {
         coverage_code: "url-complete;body-unread-policy-block", hdrs: headerSnapshot(request),
         mitigationSource: "Threat Gateway · automated client blocked"
       });
+      if (suspicious) noteVisitor(ctx, env, request, ip, 1);
       cancelInspectionBody(request);
       return blockResponse(url.hostname, ip, request.headers.get("cf-ray") || "", {}, request.cf?.country);
     }
@@ -4547,6 +4608,7 @@ const gateway = {
       } catch { console.error("adaptive policy check failed"); }
     }
     trace.detectorDecision = action;
+    if (action === "block" && !isAsset && !override && !passed && !human && sc.reasons.some((r) => LS_BOT_EVIDENCE.test(String(r)))) noteVisitor(ctx, env, request, ip, 1);
     if (action === "rate-limit") {
       setOutcomes(429); record(action,429);
       return new Response("Too many requests. Retry in 60 seconds.", { status:429, headers:{"retry-after":"60","cache-control":"no-store"} });
@@ -4594,7 +4656,7 @@ const gateway = {
   },
 };
 export default gateway;
-export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, trainModel, normalizeSettings, activePolicies };
+export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }

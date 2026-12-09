@@ -168,3 +168,6 @@ Runs on the 30-minute schedule after threat memory, outside request handling. Ta
 - Neuron figures are fixed over-estimates (100 per call) for this Worker only. Other Workers AI use on the account is not counted.
 - Escalation risk and objectives are heuristics, not forecasts.
 
+### Learned bot score (watch-only)
+
+Learns what bot clients look like compared with people, from outcomes the gateway is sure of: probe or trap blocks (bot) and solved Turnstile checks (person). Each example is guessed before it is learned, so the dashboard shows an honest hit rate under Protection → More. It stores counts of client traits plus a keyed hash per source for at most two days. It blocks nothing, and testing starts after 50 examples of each kind.
