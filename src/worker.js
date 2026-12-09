@@ -1550,7 +1550,7 @@ const TM_EPISODE_GAP = 30 * 60000;
 const TM_HALF_LIFE = 7 * TM_DAY;
 const TM_CAMPAIGN_TTL = 90 * TM_DAY;
 const TM_MAX_CAMPAIGNS = 2000;
-const TM_MAX_NEW_PER_RUN = 200;
+const TM_MAX_NEW_PER_RUN = 500;
 // How long each kind of evidence can still link new traffic. Addresses get reassigned, so they age out first.
 const TM_TTL = { ip:7 * TM_DAY, net:7 * TM_DAY, device:30 * TM_DAY, fp:30 * TM_DAY, path:90 * TM_DAY };
 
@@ -1699,11 +1699,12 @@ async function updateThreatMemory(env, now = Date.now()) {
   if (rows.length) writes.push(env.DB.prepare("INSERT INTO tm_state (key,value) VALUES ('cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(Number(rows[rows.length - 1].seq)));
   writes.push(
     env.DB.prepare("DELETE FROM tm_indicators WHERE expires_at <= ?").bind(now),
-    env.DB.prepare("DELETE FROM tm_campaigns WHERE last_seen < ? OR id NOT IN (SELECT id FROM tm_campaigns ORDER BY last_seen DESC LIMIT ?)").bind(now - TM_CAMPAIGN_TTL, TM_MAX_CAMPAIGNS),
+    env.DB.prepare("DELETE FROM tm_campaigns WHERE last_seen < ? OR id NOT IN (SELECT id FROM tm_campaigns ORDER BY last_seen + (CASE WHEN episodes > 1 THEN ? ELSE 0 END) DESC LIMIT ?)").bind(now - TM_CAMPAIGN_TTL, 30 * TM_DAY, TM_MAX_CAMPAIGNS),
     env.DB.prepare("DELETE FROM tm_indicators WHERE campaign_id NOT IN (SELECT id FROM tm_campaigns)"),
     env.DB.prepare("DELETE FROM tm_stages WHERE campaign_id NOT IN (SELECT id FROM tm_campaigns)"));
   // One transaction: evidence and cursor move together, so a failed run is simply retried.
   await env.DB.batch(writes);
+  if (result.dropped) console.warn("threat memory: new-campaign limit reached, sources skipped", result.dropped);
   return { processed:rows.length, created:result.created, dropped:result.dropped, backlog:rows.length === TM_BATCH };
 }
 
