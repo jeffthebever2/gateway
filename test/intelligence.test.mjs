@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateThreatMemory, runIntelligence, readIntelligence, intelligenceAction, scoreHour, detectPatterns, matchAdaptivePolicy,
-  redactForInference, investigateWithAI, testKeys, trainModel, normalizeSettings, RateLimiter,
+  redactForInference, investigateWithAI, jevCheck, testKeys, trainModel, normalizeSettings, RateLimiter,
   learnVisitor, readLearned, visitorTokens } from '../src/worker.js';
 
 const HOUR = 3600e3, DAY = 86400e3, now = Math.floor(Date.now() / HOUR) * HOUR + 60000;
@@ -106,6 +106,14 @@ test('key check reports status and limits without ever returning a key', async (
   assert.equal(by.AbuseIPDB.ok, false);
   assert.equal(by.ThreatFox.detail, 'not set up');
   assert.ok(!/super-secret|sk-abc/.test(JSON.stringify(results)));
+});
+
+test('Jev second opinion labels a group and replaces an unsupported summary', async () => {
+  const { RATE } = limiter();
+  const ask = (noul) => ({ run: async (model) => model === 'typesafe/jev' ? { answers:{ attack:{ type:'noul', noul:0.9 }, faithful:{ type:'noul', noul } } } : { response:'x' } });
+  assert.deepEqual(await jevCheck({ RATE, AI:ask(0.8) }, { a:1 }, 'ok'), { attack:0.9, faithful:0.8 });
+  assert.equal(await jevCheck({ RATE, AI:{ run: async () => { throw new Error('down'); } } }, {}, 'ok'), null);
+  assert.equal(await jevCheck({ RATE }, {}, 'ok'), null);
 });
 
 test('settings default to safe values', () => {
