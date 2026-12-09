@@ -1299,14 +1299,14 @@ async function aeStats(env, days, bucket) {
   const [byAction, series, hist, countries, networks, hosts, totals, recent, ipProfiles, reasonRows] = await Promise.all([
     aeSql(env, "SELECT " + A + " AS action, " + N + " AS n " + W + " GROUP BY action"),
     aeSql(env, "SELECT toUnixTimestamp(toStartOfInterval(timestamp, INTERVAL '" + hours + "' HOUR)) * 1000 AS b, " + A + " AS action, " + N + " AS n " + W + " GROUP BY b, action ORDER BY b"),
-    aeSql(env, "SELECT if(double1 >= 90, 90, intDiv(toUInt32(double1), 10) * 10) AS b, " + N + " AS n " + W + " GROUP BY b ORDER BY b"),
+    aeSql(env, "SELECT if(double1 = 0 AND blob3 NOT IN ('allow','pass'), 100, if(double1 >= 90, 90, intDiv(toUInt32(double1), 10) * 10)) AS b, " + N + " AS n " + W + " GROUP BY b ORDER BY b"),
     aeSql(env, "SELECT blob4 AS k, " + N + " AS n, SUM(if(" + BAD + ", _sample_interval, 0)) AS bad " + W + " GROUP BY k ORDER BY n DESC LIMIT 10"),
     aeSql(env, "SELECT blob5 AS k, " + N + " AS n, SUM(if(" + BAD + ", _sample_interval, 0)) AS bad " + W + " GROUP BY k ORDER BY bad DESC, n DESC LIMIT 10"),
     aeSql(env, "SELECT blob1 AS k, " + N + " AS n, SUM(if(" + BAD + ", _sample_interval, 0)) AS bad " + W + " GROUP BY k ORDER BY n DESC LIMIT 10"),
     aeSql(env, "SELECT COUNT(DISTINCT blob6) AS ips, SUM(double1 * _sample_interval) / SUM(_sample_interval) AS avg, toUnixTimestamp(MAX(timestamp)) * 1000 AS last " + W),
     aeSql(env, "SELECT toUnixTimestamp(timestamp) * 1000 AS ts, blob6 AS ip, blob4 AS country, blob8 AS city, blob14 AS region, blob9 AS region_code, blob15 AS continent, double6 AS asn, blob5 AS asorg, blob10 AS colo, double8 AS latitude, double9 AS longitude, blob16 AS timezone, blob12 AS verified_bot_category, blob13 AS tls_version, blob17 AS mitigation_source, blob1 AS host, blob2 AS path, double1 AS score, double2 AS threat_score, double3 AS automation_score, double4 AS behavior_score, double5 AS confidence, blob3 AS action, blob7 AS reasons, blob20 AS outcome_meta, double10 AS origin_state, double11 AS suspicious_state, double12 AS event_schema " + W + " ORDER BY ts DESC LIMIT 150"),
     aeSql(env, "SELECT blob6 AS ip, argMax(blob4, timestamp) AS country, argMax(blob8, timestamp) AS city, argMax(blob14, timestamp) AS region, argMax(blob9, timestamp) AS region_code, argMax(blob15, timestamp) AS continent, argMax(double6, timestamp) AS asn, argMax(blob5, timestamp) AS asorg, argMax(blob10, timestamp) AS colo, argMax(double8, timestamp) AS latitude, argMax(double9, timestamp) AS longitude, argMax(blob16, timestamp) AS timezone, argMax(blob12, timestamp) AS verified_bot_category, argMax(blob13, timestamp) AS tls_version, " + N + " AS n, SUM(if(" + BAD + ", _sample_interval, 0)) AS bad, MAX(double1) AS max_score, toUnixTimestamp(MAX(timestamp)) * 1000 AS last, argMax(blob17, timestamp) AS mitigations " + W + " GROUP BY ip ORDER BY bad DESC, n DESC LIMIT 50"),
-    aeSql(env, "SELECT blob7 AS reasons, " + N + " AS n " + W + " AND blob7 != '' GROUP BY reasons ORDER BY n DESC LIMIT 400"),
+    aeSql(env, "SELECT blob3 AS action, blob7 AS reasons, " + N + " AS n " + W + " AND blob7 != '' AND blob3 IN ('block','challenge','reject','decoy','rate-limit') GROUP BY action,reasons ORDER BY n DESC LIMIT 400"),
   ]);
   return { byAction, series, hist, countries, networks, hosts, totals: totals[0] || {}, recent:decodeTelemetryRows(recent), ipProfiles, reasonRows };
 }
@@ -1438,6 +1438,21 @@ function incidentId(key, first) {
   return "inc-" + first.toString(36) + "-" + (hash >>> 0).toString(36);
 }
 
+// Fixed labels derived from paths. Only these labels, never attacker supplied URLs,
+// are sent to Workers AI for incident explanation.
+function attackTargetHint(raw) {
+  const path = String(raw || "").replace(/^[A-Z]+\s+/, "").split("?", 1)[0].toLowerCase();
+  if (/^\/(?:\.env(?:\b|[.~_-])|\.aws\/|\.ssh\/)/.test(path)) return "environment or credential file names";
+  if (/^\/\.git(?:\/|$)/.test(path)) return "repository metadata paths";
+  if (/^\/(?:wp-|wordpress(?:\/|$))/.test(path)) return "WordPress-style paths";
+  if (/^\/(?:phpmyadmin|administrator|admin)(?:\/|$)/.test(path)) return "administration paths";
+  if (/^\/(?:cgi-bin|vendor\/phpunit|actuator)(?:\/|$)/.test(path)) return "software or server component paths";
+  if (/(?:\.bak|\.old|\.save|\.zip|\.sql|~)$/.test(path)) return "backup or archive file names";
+  if (/\.php(?:\/|$)/.test(path)) return "PHP-style endpoints";
+  if (/^\/\./.test(path)) return "hidden file names";
+  return "other routes";
+}
+
 function summarizeAttackIncidents(rows, { now = Date.now(), capped = false } = {}) {
   const byTarget = new Map(), all = [];
   const sorted = [...rows].sort((a,b) => Number(a.ts) - Number(b.ts));
@@ -1455,7 +1470,7 @@ function summarizeAttackIncidents(rows, { now = Date.now(), capped = false } = {
       current = { id:incidentId(key, ts), host, type:category.type, target:category.target,
         evidence:category.evidence, first:ts, last:ts, requests:0, blocked:0, challenged:0,
         other:0, originContacted:0, originNotContacted:0, originUnknown:0,
-        originStatuses:{}, sources:new Set(), fingerprints:new Set(), samplePaths:new Set() };
+        originStatuses:{}, sources:new Set(), fingerprints:new Set(), samplePaths:new Set(), paths:new Set(), targetHints:new Map() };
       byTarget.set(key,current); all.push(current);
     }
     current.last = ts; current.requests++;
@@ -1470,6 +1485,9 @@ function summarizeAttackIncidents(rows, { now = Date.now(), capped = false } = {
     else current.originUnknown++;
     if (row.ip && current.sources.size < 3001) current.sources.add(String(row.ip));
     if (row.fingerprint && current.fingerprints.size < 3001) current.fingerprints.add(String(row.fingerprint));
+    if (current.paths.size < 3001) current.paths.add(String(row.path || "").replace(/^[A-Z]+\s+/, "").split("?",1)[0].slice(0,160));
+    const hint = attackTargetHint(row.path);
+    current.targetHints.set(hint, (current.targetHints.get(hint) || 0) + 1);
     if (current.samplePaths.size < 4) current.samplePaths.add(String(row.path || "").split("?",1)[0].slice(0,160));
   }
   const bySource = new Map();
@@ -1487,10 +1505,10 @@ function summarizeAttackIncidents(rows, { now = Date.now(), capped = false } = {
   };
   return { available:true, kind:"worker-incident-observations-v1", window:"24h", capped, truncatedGroups:Math.max(0,all.length-40),
     note:"Worker-recorded suspicious requests only. Cloudflare edge events and sampled ordinary traffic are excluded. A request reaching the origin does not prove an exploit succeeded.",
-    incidents:all.sort((a,b) => b.last - a.last).slice(0,40).map(({sources,fingerprints,samplePaths,...r}) => ({ ...r, distinctIps:sources.size,
+    incidents:all.sort((a,b) => b.last - a.last).slice(0,40).map(({sources,fingerprints,samplePaths,paths,targetHints,...r}) => ({ ...r, distinctIps:sources.size, distinctPaths:paths.size, durationMs:Math.max(0,r.last-r.first),
       relatedTechniques:related({ ...r, sources }),
-      fingerprints:fingerprints.size, samplePaths:[...samplePaths], partial:capped, priority:r.originContacted>0?"review origin":r.requests>=5&&sources.size>=2?"coordinated probes":"observed",
-      suggestion:r.originContacted>0?"Check this route and its origin logs; the recorded status does not prove a vulnerability.":"Review this pattern and watch for repeats; no new rule was applied." })) };
+      fingerprints:fingerprints.size, samplePaths:[...samplePaths], targetHints:[...targetHints].sort((a,b) => b[1]-a[1]).slice(0,4).map(([name,count]) => ({name,count})), partial:capped, priority:r.originContacted>0?"review origin":r.requests>=5&&sources.size>=2?"multi-IP probes":"observed",
+      suggestion:r.originContacted>0?"Check the matching origin logs and route; the status does not prove exploitation.":sources.size>1?"Compare these IPs across your sites and watch for repeat attempts."+(r.originNotContacted===r.requests&&r.blocked+r.challenged===r.requests?" Current rules stopped the recorded requests before origin.":""):"Watch for repeats from this IP and check origin logs if a later request reaches the site." })) };
 }
 
 async function readAttackIncidents(env) {
@@ -1505,19 +1523,20 @@ async function readAttackIncidents(env) {
 async function explainAttackIncident(env, incident) {
   const facts = { type:incident.type, target:incident.target, host:incident.host, first:incident.first,
     last:incident.last, requests:incident.requests, distinctIps:incident.distinctIps,
+    distinctPaths:incident.distinctPaths, durationMs:incident.durationMs,
     blocked:incident.blocked, challenged:incident.challenged, originContacted:incident.originContacted,
     originUnknown:incident.originUnknown, originStatuses:incident.originStatuses,
-    evidence:incident.evidence, relatedTechniques:incident.relatedTechniques, partial:incident.partial === true };
+    evidence:incident.evidence, targetHints:incident.targetHints, relatedTechniques:incident.relatedTechniques, partial:incident.partial === true };
   const fallback = `${incident.requests} ${incident.type} request(s) against ${incident.host}. ${incident.blocked} blocked, ${incident.challenged} challenged; ${incident.originContacted} reached the origin. The observed requests do not establish intent or a successful exploit.`;
   if (!env.AI) return { text:fallback, source:"recorded signals" };
   try {
     // Only fixed categories and bounded numerical facts go to the model. Never pass
     // attacker-controlled paths, query strings, headers or request bodies as instructions.
-    const response = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", { messages:[
-      {role:"system",content:"Explain this observed web-security incident in 2 short sentences. Use only the JSON facts. A blocked request did not reach the origin. Origin contact and HTTP 200 do not establish a successful exploit. Do not claim intent, vulnerability, attribution, or that sampled data is complete."},
+    const response = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages:[
+      {role:"system",content:"Write one short plain-English sentence about the observed URL target categories and the breadth or timing of this pattern. Say what they are consistent with, not what the actor intended. Name at most two of the most frequent specific targetHints; skip 'other routes'. Example style: 'Requests for PHP-style and backup URLs across many different paths in minutes look consistent with automated scanning.' Do not say 'as URL names', quote the labels, refer to JSON fields, list all counts, or discuss origin, HTTP responses, next steps or vulnerabilities. URL names do not prove software is installed; overlapping IPs do not prove one actor. Do not claim intent, a vulnerability, attribution, or complete coverage."},
       {role:"user",content:JSON.stringify(facts)}], max_tokens:150, temperature:0.1 });
     const text = String(response?.response || "").trim().slice(0,1000);
-    if (text) return { text, source:"Workers AI" };
+    if (text && !/\b(?:no(?:ne)?|without|never|did not)\b.{0,40}\b(?:HTTP\s+response|response)\b/i.test(text)) return { text, source:"Workers AI" };
   } catch {}
   return { text:fallback, source:"recorded signals" };
 }
@@ -1533,22 +1552,23 @@ async function stats(env, range) {
   const [byAction, series, hist, countries, networks, hosts, totals, topIps, recent, reasonRows, ipProfiles] = (await env.DB.batch([
     bind(`SELECT ${A} AS action, SUM(weight) n FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY ${A}`, since),
     bind(`SELECT (ts/${bucket})*${bucket} b, ${A} AS action, SUM(weight) n FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY b, ${A} ORDER BY b`, since),
-    bind(`SELECT MIN((score/10)*10, 90) b, SUM(weight) n FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY b ORDER BY b`, since),
+    bind(`SELECT CASE WHEN COALESCE(score,0)=0 AND action NOT IN ('allow','pass') THEN -10 ELSE MIN((COALESCE(score,0)/10)*10, 90) END b, SUM(weight) n FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY b ORDER BY b`, since),
     bind(`SELECT country k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY country ORDER BY n DESC LIMIT 10`, since),
     bind(`SELECT asorg k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY asorg ORDER BY bad DESC, n DESC LIMIT 10`, since),
     bind(`SELECT host k, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY host ORDER BY n DESC LIMIT 10`, since),
     bind(`SELECT COUNT(DISTINCT ip) ips, AVG(score) avg, MAX(ts) last FROM events WHERE ts>? AND ${MONITOR_D1}`, since),
     bind(`SELECT ip, country, asorg, SUM(weight) n, MAX(score) s, MAX(ts) last FROM events WHERE ts>? AND ${MONITOR_D1} AND ${BAD} GROUP BY ip ORDER BY n DESC LIMIT 12`, since),
     bind(`SELECT ts, ip, country, city, region, region_code, continent, asn, asorg, colo, latitude, longitude, timezone, verified_bot_category, tls_version, mitigation_source, host, path, score, threat_score, automation_score, behavior_score, confidence, action, reasons, detector_decision, delivery, origin_contacted, suspicious, coverage_code, policy_version, ray_id FROM events WHERE ts>? AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 150`, since),
-    bind(`SELECT reasons, weight FROM events WHERE ts>? AND ${MONITOR_D1} AND reasons != '' ORDER BY ts DESC LIMIT 3000`, since),
+    bind(`SELECT action, reasons, weight FROM events WHERE ts>? AND ${MONITOR_D1} AND reasons != '' AND action IN ('block','challenge','reject','decoy','rate-limit') ORDER BY ts DESC LIMIT 3000`, since),
     bind(`SELECT ip, country, city, region, region_code, continent, asn, asorg, colo, latitude, longitude, timezone, verified_bot_category, tls_version, SUM(weight) n, SUM(CASE WHEN ${BAD} THEN weight ELSE 0 END) bad, MAX(score) max_score, MAX(ts) last, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ts>? AND ${MONITOR_D1} GROUP BY ip ORDER BY bad DESC, n DESC LIMIT 50`, since),
   ])).map(r => r.results || []);
-  const sig = {};
+  const sig = {}, decisionSig = {};
   for (const r of reasonRows) for (const part of r.reasons.split(", ")) {
     const k = part.replace(/ \+\d+$/, "").replace(/^country .+/, "non-US country").replace(/^rate .+/, "high request rate");
-    sig[k] = (sig[k] || 0) + r.weight;
+    sig[k] = (sig[k] || 0) + r.weight; const key=String(r.action||'unknown')+'|'+k;decisionSig[key]=(decisionSig[key]||0)+r.weight;
   }
   const signals = Object.entries(sig).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, n]) => ({ k, n }));
+  const decisionSignals=Object.entries(decisionSig).sort((a,b)=>b[1]-a[1]).slice(0,80).map(([key,n])=>({action:key.slice(0,key.indexOf('|')),k:key.slice(key.indexOf('|')+1),n}));
   const totalsHolder = {}; let source = "d1";
   if (env.CF_OPS_TOKEN && env.REQ) {
     try {
@@ -1563,9 +1583,10 @@ async function stats(env, range) {
       totals.splice(0, totals.length, ae.totals);
       recent.splice(0, recent.length, ...ae.recent);
       ipProfiles.splice(0, ipProfiles.length, ...ae.ipProfiles);
-      for (const k of Object.keys(sig)) delete sig[k];
-      for (const r of ae.reasonRows) for (const part of String(r.reasons || "").split(", ")) { if (!part) continue; const k = part.replace(/ [+-]\d+$/, "").replace(/^country .+/, "non-US country").replace(/^rate .+/, "high request rate"); sig[k] = (sig[k] || 0) + r.n; }
+      for (const k of Object.keys(sig)) delete sig[k];for (const k of Object.keys(decisionSig)) delete decisionSig[k];
+      for (const r of ae.reasonRows) for (const part of String(r.reasons || "").split(", ")) { if (!part) continue; const k = part.replace(/ [+-]\d+$/, "").replace(/^country .+/, "non-US country").replace(/^rate .+/, "high request rate"); sig[k] = (sig[k] || 0) + r.n;const key=String(r.action||'unknown')+'|'+k;decisionSig[key]=(decisionSig[key]||0)+r.n; }
       signals.splice(0, signals.length, ...Object.entries(sig).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, n]) => ({ k, n })));
+      decisionSignals.splice(0,decisionSignals.length,...Object.entries(decisionSig).sort((a,b)=>b[1]-a[1]).slice(0,80).map(([key,n])=>({action:key.slice(0,key.indexOf('|')),k:key.slice(key.indexOf('|')+1),n})));
       source = "analytics-engine";
     } catch (e) { source = "d1-fallback: " + String(e.message || e).slice(0, 120); }
   }
@@ -1574,7 +1595,7 @@ async function stats(env, range) {
   const cfHistory = await q("SELECT bucket, events, mitigated, unique_ips, top_ips, top_countries, top_paths, actions, updated_at FROM cf_hourly WHERE bucket>? ORDER BY bucket", since - 3600000).catch(() => []);
   const feeds = (await env.INTEL.get("status", "json")) || {};
   const meta = (await env.INTEL.get("meta", "json")) || {};
-  return { source, wafSync, learn: learnLast, meta, range: days === 7 ? "7d" : "24h", bucket, since, byAction, series, hist, countries, networks, hosts, totals: totals[0] || {}, topIps, ipProfiles, recent: recent.map(classifyLegacyTelemetry), signals, feeds, cfHistory, thresholds: { challenge: CHALLENGE_AT, block: BLOCK_AT }, now: Date.now(), coverage: { ipv4ThreatIndex: true, ipv6ThreatIndex: true, note: "IPv4 and IPv6 threat-feed ranges are indexed when the feed publishes them; Cloudflare edge heuristics still apply." } };
+  return { source, wafSync, learn: learnLast, meta, range: days === 7 ? "7d" : "24h", bucket, since, byAction, series, hist, countries, networks, hosts, totals: totals[0] || {}, topIps, ipProfiles, recent: recent.map(classifyLegacyTelemetry), signals, decisionSignals, feeds, cfHistory, thresholds: { challenge: CHALLENGE_AT, block: BLOCK_AT }, now: Date.now(), coverage: { ipv4ThreatIndex: true, ipv6ThreatIndex: true, note: "IPv4 and IPv6 threat-feed ranges are indexed when the feed publishes them; Cloudflare edge heuristics still apply." } };
 }
 
 const DASH = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Threat Gateway</title>
@@ -1796,6 +1817,7 @@ const DASH_UI_FOLLOWUP_OVERLAY_FIXES = [["g=t.ip,v=+e.hits||0,","g=t.ip,v=l.leng
 /* Keep historical allowed decisions separate from recorded current outcomes. */
 const DASH_ALLOWED_ORIGIN_MAIN_FIXES = [["ser={allow:[],pass:[],challenge:[],block:[],verified:[],decoy:[],error:[],\"rate-limit\":[],reject:[]}","ser={allow:[],pass:[],challenge:[],block:[],verified:[],decoy:[],error:[],\"rate-limit\":[],reject:[],\"legacy-allow\":[]}"],["+(l.reject||0),u=","+(l.reject||0)+(l[\"legacy-allow\"]||0),u="],["e.ser.reject[a]}","e.ser.reject[a]+e.ser[\"legacy-allow\"][a]}"],["\"Decoys and errors counted separately\"","d(l[\"legacy-allow\"]||0)+\" earlier allowed · origin unknown\""],["rejected:l.reject||0}}","rejected:l.reject||0,legacy:l[\"legacy-allow\"]||0}}"],["function M(t){","function M(t){if(t.action===\"legacy-allow\"){var prior=M(Object.assign({},t,{action:t.recorded_action===\"pass\"?\"pass\":\"allow\"}));return(prior!==\"Allowed by gateway policy\"?prior+\" · \":\"\")+\"Earlier allowed · origin unknown\"+(t.reasons?\" · \"+String(t.reasons):\"\");}"],["\"Normal page visit\"","\"Allowed by gateway policy\""],["u:\"Other outcome\"};","u:\"Other outcome\",h:\"Earlier allowed\"};"],["reject:\"j\"})[o=t.action]","reject:\"j\",\"legacy-allow\":\"h\"})[o=t.action]"],[".pill.u{background:#ffffff10;color:var(--mu)}",".pill.u{background:#ffffff10;color:var(--mu)}.pill.h{background:#94a3b820;color:#94a3b8}"],["e.ser.reject[t]}","e.ser.reject[t]+e.ser[\"legacy-allow\"][t]}"],["[e.ser.reject[t],\"#da8e9b\"]]","[e.ser.reject[t],\"#da8e9b\"],[e.ser[\"legacy-allow\"][t],\"#94a3b8\"]]"],["\"\\nRejected: \"+d(s[6][0])","\"\\nRejected: \"+d(s[6][0])+\"\\nEarlier allowed (origin unknown): \"+d(s[7][0])"],["l=[t.blk,t.chl,t.good,t.decoy,t.error,t.limited,t.rejected],p=[a,n,r,\"#b79bea\",\"#e7a66e\",\"#e5c355\",\"#da8e9b\"]","l=[t.blk,t.chl,t.good,t.decoy,t.error,t.limited,t.rejected,t.legacy],p=[a,n,r,\"#b79bea\",\"#e7a66e\",\"#e5c355\",\"#da8e9b\",\"#94a3b8\"]"],["[\"Rejected\",t.rejected,\"#da8e9b\"]]","[\"Rejected\",t.rejected,\"#da8e9b\"],[\"Earlier allowed\",t.legacy,\"#94a3b8\"]]"],["s(\"rsub\").textContent=\"All \"+d(t.tot)+\" checked requests\"","s(\"rsub\").textContent=\"All \"+d(t.tot)+\" checked requests\"+(t.legacy?\" · \"+d(t.legacy)+\" earlier allowed: origin unknown\":\"\")"],["<span><span class=\"dot\" style=\"background:#da8e9b\"></span>Rejected</span>","<span><span class=\"dot\" style=\"background:#da8e9b\"></span>Rejected</span><span title=\"Historical allowed decisions: origin contact was not recorded\"><span class=\"dot\" style=\"background:#94a3b8\"></span>Earlier allowed · origin unknown</span>"]];
 const DASH_ALLOWED_ORIGIN_OVERLAY_FIXES = [["function h(t){","function h(t){if(t.action===\"legacy-allow\"){var prior=h(Object.assign({},t,{action:t.recorded_action===\"pass\"?\"pass\":\"allow\"}));return(prior!==\"Allowed by gateway policy\"?prior+\" · \":\"\")+\"Earlier allowed · origin unknown\"+(t.reasons?\" · \"+String(t.reasons):\"\");}"],["\"Normal page visit\"","\"Allowed by gateway policy\""],["flag:\"Operator flag\"})","flag:\"Operator flag\",\"legacy-allow\":\"Earlier allowed\"})"],["var e=k(t[2]);return","var e=k(t[2]),outcomeColor=t[1]===\"Earlier allowed\"?\"#94a3b8\":e;return"],["<span class=\"pill\" style=\"color:'+e+\";background:color-mix(in oklch,\"+e+' 15%,transparent);border-color:transparent\">","<span class=\"pill\" style=\"color:'+outcomeColor+\";background:color-mix(in oklch,\"+outcomeColor+' 15%,transparent);border-color:transparent\">"]];
+function patchDashboardAccuracy(html,overlay){function section(start,end,newSource){var a=html.indexOf(start),b=a<0?-1:html.indexOf(end,a+start.length);if(a<0||b<0)throw new Error("Dashboard accuracy anchor missing: "+start);html=html.slice(0,a)+newSource+html.slice(b)}if(overlay){section("function h(t){","function f(t){","function h(t){var action=String(t.action||\"\"),status={block:\"Blocked\",challenge:\"Challenged\",allow:\"Allowed\",pass:\"Allowed\",verified:\"Verified\",reject:\"Rejected\",decoy:\"Decoy served\",error:\"Gateway error\",\"rate-limit\":\"Rate limited\",\"legacy-allow\":\"Historical allowed\"}[action]||\"Unknown\";var why=String(t.reasons||\"\").split(\", \").filter(Boolean).map(function(v){v=v.replace(/\\s+[+-]\\d+$/,\"\");if(v===\"existing temporary security block\")return \"Existing temporary IP block\";if(v===\"client identity unavailable\"||v===\"shared-worker-client-identity\")return \"Client identity unavailable\";if(/^tripwire:/i.test(v))return \"Robots.txt tripwire path\";if(/^trap host:/i.test(v))return \"Trap hostname request\";if(/^auto-learned block/i.test(v))return \"Previously auto-blocked IP\";if(/^campaign network:/i.test(v))return \"Attack-linked network\";if(/^campaign TLS fingerprint:/i.test(v))return \"TLS fingerprint linked to attacking IPs\";if(/^request inspection:/i.test(v))return \"Unsafe request content or method\";if(/^feed:/i.test(v))return \"Threat list: \"+v.slice(5).replace(/_/g,\" \");if(/^automation:/i.test(v))return \"Automation: \"+v.slice(11);if(/^behavior:/i.test(v))return \"Behavior: \"+v.slice(9);if(/^threat:/i.test(v))return \"Threat: \"+v.slice(7);return v});return status+(why.length?\" · \"+why.slice(0,3).join(\" · \")+(why.length>3?\" · +\"+(why.length-3)+\" more signals\":\"\"):\" · no detailed reason recorded\")}");if(!html.includes('["Blocked / challenged",M+S]')||!html.includes('["Minutes covered",Math.round(T/60)]'))throw new Error("IP metrics missing");html=html.replace('["Blocked / challenged",M+S]','["Blocked · recent",M]').replace('["Minutes covered",Math.round(T/60)]','["Challenged · recent",S]');if(!html.includes('["Result",w?A(w.action)'))throw new Error("IP result missing");if(html.includes("return{ip:g,breakdown:t.breakdown"))html=html.replace("return{ip:g,breakdown:t.breakdown","return{ip:g,lastDecision:w?w.action:null,breakdown:t.breakdown");else if(html.includes("return{ip:g,ver:"))html=html.replace("return{ip:g,ver:","return{ip:g,lastDecision:w?w.action:null,ver:");else throw new Error("IP response missing");html=html.split('t.score>=70?"✕":"✓"').join('(t.lastDecision==="block"?"✕":t.lastDecision==="challenge"?"?":t.lastDecision==="allow"||t.lastDecision==="pass"?"✓":"–")');html=html.replace("'+t.verdict+'","'+(t.lastDecision?A(t.lastDecision)+' · '+t.verdict:t.verdict)+'");}else{section("function M(t){","var S={b:","function M(t){var action=String(t.action||\"\"),status={block:\"Blocked\",challenge:\"Challenged\",allow:\"Allowed\",pass:\"Allowed\",verified:\"Verified\",reject:\"Rejected\",decoy:\"Decoy served\",error:\"Gateway error\",\"rate-limit\":\"Rate limited\",\"legacy-allow\":\"Historical allowed\"}[action]||\"Unknown\";var why=String(t.reasons||\"\").split(\", \").filter(Boolean).map(function(v){v=v.replace(/\\s+[+-]\\d+$/,\"\");if(v===\"existing temporary security block\")return \"Existing temporary IP block\";if(v===\"client identity unavailable\"||v===\"shared-worker-client-identity\")return \"Client identity unavailable\";if(/^tripwire:/i.test(v))return \"Robots.txt tripwire path\";if(/^trap host:/i.test(v))return \"Trap hostname request\";if(/^auto-learned block/i.test(v))return \"Previously auto-blocked IP\";if(/^campaign network:/i.test(v))return \"Attack-linked network\";if(/^campaign TLS fingerprint:/i.test(v))return \"TLS fingerprint linked to attacking IPs\";if(/^request inspection:/i.test(v))return \"Unsafe request content or method\";if(/^feed:/i.test(v))return \"Threat list: \"+v.slice(5).replace(/_/g,\" \");if(/^automation:/i.test(v))return \"Automation: \"+v.slice(11);if(/^behavior:/i.test(v))return \"Behavior: \"+v.slice(9);if(/^threat:/i.test(v))return \"Threat: \"+v.slice(7);return v});return status+(why.length?\" · \"+why.slice(0,3).join(\" · \")+(why.length>3?\" · +\"+(why.length-3)+\" more signals\":\"\"):\" · no detailed reason recorded\")}");section("function N(t){","function R(t,e,a,n){","function N(t){var e=d3.select(\"#score\");e.selectAll(\"*\").remove();var w=e.node().clientWidth||410,h=230,L=40,R=8,T=35,B=34,f={},bins=[-10,0,10,20,30,40,50,60,70,80,90];e.attr(\"viewBox\",\"0 0 \"+w+\" \"+h).attr(\"aria-label\",\"Threat scores with early stops separated\");(t.hist||[]).forEach(function(v){var b=+v.b,n=+v.n;if(Number.isFinite(b)&&Number.isFinite(n)){b=b<0||b===100?-10:Math.min(90,Math.floor(b/10)*10);f[b]=(f[b]||0)+n}});var vals=bins.map(function(v){return f[v]||0}),mx=Math.max(4,d3.max(vals)||0),x=d3.scaleBand(d3.range(11),[L,w-R]).padding(.22),y=d3.scaleLinear([0,mx],[h-B,T]).nice(),cut=function(q){q=Math.max(0,Math.min(99.9,q));return x(1+Math.floor(q/10))+(q%10)/10*x.step()},p25=cut(25),p70=cut(70);[[x(0),x.bandwidth(),\"#94a3b8\"],[x(1),p25-x(1),r],[p25,p70-p25,n],[p70,x(10)+x.bandwidth()-p70,a]].forEach(function(q){e.append(\"rect\").attr(\"x\",q[0]).attr(\"y\",T).attr(\"width\",Math.max(0,q[1])).attr(\"height\",h-B-T).attr(\"fill\",q[2]).attr(\"opacity\",.06)});e.append(\"g\").attr(\"class\",\"axis\").attr(\"transform\",\"translate(\"+L+\",0)\").call(d3.axisLeft(y).ticks(3).tickSize(-(w-L-R)).tickPadding(6).tickFormat(d3.format(\"~s\"))).select(\".domain\").remove();e.selectAll(\".scorebar\").data(vals).enter().append(\"rect\").attr(\"class\",\"scorebar\").attr(\"x\",function(v,j){return x(j)}).attr(\"width\",x.bandwidth()).attr(\"y\",function(v){return y(v)}).attr(\"height\",function(v){return Math.max(2,y(0)-y(v))}).attr(\"rx\",3).attr(\"fill\",function(v,j){return j===0?\"#94a3b8\":bins[j]>=70?a:bins[j]>=20?n:r}).attr(\"opacity\",function(v){return v?1:.2}).append(\"title\").text(function(v,j){return j===0?\"Not scored: \"+d(v)+\" early stops\":\"Score \"+bins[j]+\"–\"+(bins[j]===90?100:bins[j]+9)+\": \"+d(v)+\" requests; action is displayed separately\"});e.append(\"g\").attr(\"class\",\"axis\").attr(\"transform\",\"translate(0,\"+(h-B)+\")\").call(d3.axisBottom(x).tickValues([0,1,3,5,7,9]).tickFormat(function(j){return j===0?\"N/S\":String(bins[j])}).tickSize(0).tickPadding(7)).select(\".domain\").remove();[[p25,n,\"25\"],[p70,a,\"70\"]].forEach(function(q){e.append(\"line\").attr(\"x1\",q[0]).attr(\"x2\",q[0]).attr(\"y1\",T-10).attr(\"y2\",h-B).attr(\"stroke\",q[1]).attr(\"stroke-dasharray\",\"3 3\");e.append(\"text\").attr(\"x\",q[0]+3).attr(\"y\",T-15).attr(\"fill\",q[1]).attr(\"font-size\",10).text(q[2])});e.append(\"text\").attr(\"x\",x(0)+x.bandwidth()/2).attr(\"y\",T-15).attr(\"text-anchor\",\"middle\").attr(\"fill\",\"#94a3b8\").attr(\"font-size\",10).text(\"N/S\");var hi=d3.maxIndex(vals);if(vals[hi]>0)e.append(\"text\").attr(\"x\",x(hi)+x.bandwidth()/2).attr(\"y\",y(vals[hi])-5).attr(\"text-anchor\",\"middle\").attr(\"fill\",\"#fff\").attr(\"font-size\",11).text(c(vals[hi]))}");section("function H(t){","function P(t){","function H(t){var rows=(t.decisionSignals||[]).filter(function(v){return v&&+v.n>0&&v.k}).map(function(v){var raw=String(v.k),act=String(v.action||\"unknown\"),m=/^feed:(.+)/.exec(raw),label=raw;if(m){var f=x&&x.feeds&&x.feeds[m[1]];label=\"Threat list: \"+(f&&f.name?f.name:m[1].replace(/_/g,\" \"))}else if(raw===\"existing temporary security block\")label=\"Existing temporary IP block\";else if(raw===\"client identity unavailable\"||raw===\"shared-worker-client-identity\")label=\"Client identity unavailable\";else if(/^trap host:/i.test(raw))label=\"Trap hostname request\";else if(/^tripwire:/i.test(raw))label=\"Robots.txt tripwire path\";else if(/^campaign network:/i.test(raw))label=\"Attack-linked network\";else if(/^campaign TLS fingerprint:/i.test(raw))label=\"Attacker-linked TLS fingerprint\";else if(/^auto-learned block/i.test(raw))label=\"Previously auto-blocked IP\";else label=raw.replace(/^(automation|threat|behavior):/i,function(s,p){return p.toUpperCase()+\": \"});label=label.replace(/\\s+[+-]\\d+$/,\"\");var kind={block:\"Blocked\",challenge:\"Challenged\",reject:\"Rejected\",decoy:\"Decoy\",\"rate-limit\":\"Rate limited\"}[act]||act;return {l:kind+\" · \"+label,v:+v.n||0,x:\"signal matches\",c:act===\"block\"?a:act===\"challenge\"?n:i,act:act}}).sort(function(p,q){return q.v-p.v});var shown=rows.filter(function(v){return v.act===\"block\"}).slice(0,8).concat(rows.filter(function(v){return v.act===\"challenge\"}).slice(0,4),rows.filter(function(v){return v.act!==\"block\"&&v.act!==\"challenge\"}).slice(0,3)).sort(function(p,q){return q.v-p.v}).slice(0,15);R(\"signals\",shown,i,\"No recorded security-action reasons.\")}");html=html.replace("How risky were visitors?","Risk scores and early stops").replace("Threat score from 0 (safe) to 100 (dangerous)","Grey = not scored; score bands are not enforcement decisions").replace("Why requests were flagged","Why requests were blocked or challenged").replace("Most common reasons, by number of requests","Exact recorded signals grouped by actual action");var anchor='<div id="signals" style="display:grid;gap:12px"></div>';if(html.includes(anchor))html=html.replace(anchor,anchor+'<div style="font-size:11px;color:var(--dim);margin-top:8px">One request can match multiple signals.</div>');}return html.split("Asked to verify").join("Challenged")}
 function patchDashboardHtml(html, edits) { return edits.reduce((u, [a,b]) => u.includes(a) ? u.replace(a, () => b) : u, html); }
 const DASH_ENRICH_FIXES = [
   ["return{ip:g,ver:g.indexOf","return{ip:g,breakdown:t.breakdown,fieldSources:t.fieldSources,abuseReport:t.abuseReport,manualReport:t.manualReport,reportEvidenceUnavailable:t.reportEvidenceUnavailable,ver:g.indexOf"],
@@ -1832,9 +1854,11 @@ async function loadDashCC(env) {
     if (parts.every((p) => p) && html.startsWith("<!doctype") && html.trimEnd().endsWith("</html>")) {
       let extra = add.every((p) => p) ? patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(add.join(""), DASH_OVERLAY_FIXES), DASH_OVERLAY_OUTCOME_FIXES), DASH_UI_FOLLOWUP_OVERLAY_FIXES), DASH_ALLOWED_ORIGIN_OVERLAY_FIXES) : "";
       extra = patchDashboardHtml(extra, DASH_ENRICH_FIXES);
+      extra = patchDashboardAccuracy(extra, true);
       if (extra) extra += "<script>\ndocument.addEventListener(\"click\", async function(event) {\n  const btn=event.target.closest?.(\"button[data-abuse-report-ip]\");\n  if (!btn || btn.disabled) return;\n  const panel=btn.closest(\"details\"), draft=panel?.querySelector(\"textarea\"), status=panel?.querySelector(\"[data-abuse-report-status]\");\n  if (!draft || !status) return;\n  const ip=decodeURIComponent(btn.dataset.abuseReportIp);\n  if (!window.confirm(\"Submit this reviewed report for \"+ip+\" to AbuseIPDB?\")) return;\n  btn.disabled=true;status.textContent=\"Submitting…\";\n  try {\n    const r=await fetch(\"/api/abuse-report\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({ip,reviewedComment:draft.value})});\n    const result=await r.json();\n    status.textContent=result.state===\"reported\"?\"Accepted by AbuseIPDB.\":result.error||\"Submission could not be confirmed.\";\n    if (result.state===\"reported\") btn.textContent=\"Report accepted\";\n    else if (result.state!==\"already_reported\") btn.disabled=false;\n  } catch {status.textContent=\"Submission could not be confirmed. Check My Reports before retrying.\";btn.disabled=false;}\n});\n</script>";
       html = patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(html, DASH_MAIN_FIXES), DASH_OUTCOME_FIXES), DASH_UI_FOLLOWUP_MAIN_FIXES)
       html = patchDashboardHtml(html, DASH_ALLOWED_ORIGIN_MAIN_FIXES);
+      html = patchDashboardAccuracy(html, false);
       const at = html.lastIndexOf("</body>");
       if (extra.startsWith("<style>") && at > 0) html = html.slice(0, at) + extra + html.slice(at);
       ccCache = { at: Date.now(), html }; return html;
@@ -2376,7 +2400,7 @@ async function morningDigest(env) {
   const mode = await env.INTEL.get("attack:mode").then((v) => !!v).catch(() => false);
   const facts = "Last 24 hours. Blocked requests: " + blocked.n + " from " + blocked.ips + " IPs (all got a 403 and never reached the sites). Challenged: " + chal.n + ". Top blocked sources: " + (top.map((x) => (x.cc || "?") + " " + String(x.org || "").slice(0, 28) + " x" + x.n + " (" + String(x.reasons || "").replace(/\s*\+\d+/g, "").slice(0, 50) + ")").join("; ") || "none") + ". Honeypot login attempts captured: " + honey + ". Known attacker tools and networks being auto-blocked: " + (camp.ua.length + camp.asn.length) + ". Attack mode active: " + (mode ? "yes" : "no") + ".";
   let text = "";
-  try { const ai = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", { messages: [{ role: "system", content: "You write a short morning security text message for a website owner. Plain English, at most 55 words, no markdown, no emojis. Say how many requests were blocked and anything notable. Use only the facts given and do not invent anything." }, { role: "user", content: facts }], max_tokens: 130 }); text = String((ai && ai.response) || "").trim(); } catch {}
+  try { const ai = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages: [{ role: "system", content: "You write a short morning security text message for a website owner. Plain English, at most 55 words, no markdown, no emojis. Say how many requests were blocked and anything notable. Use only the facts given and do not invent anything." }, { role: "user", content: facts }], max_tokens: 130 }); text = String((ai && ai.response) || "").trim(); } catch {}
   if (text.length < 20) text = "Blocked " + blocked.n + " requests from " + blocked.ips + " IPs and challenged " + chal.n + " in the last 24h. " + honey + " honeypot logins captured. Attack mode: " + (mode ? "on" : "off") + ".";
   await sendSendblue(env, "Threat Gateway morning report: " + text.slice(0, 430));
   await env.INTEL.put("digest:last", today, { expirationTtl: 172800 });
@@ -2429,7 +2453,7 @@ async function attackSummary(env, i) {
   if (!env.AI) return fallback;
   try {
     const p = new Promise((resolve) => setTimeout(() => resolve(fallback), 3000));
-    const run = env.AI.run("@cf/meta/llama-3.1-8b-instruct", { max_tokens: 60, messages: [
+    const run = env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { max_tokens: 60, messages: [
       { role: "system", content: "You write one short plain-English sentence (max 22 words) for a text-message alert saying what kind of attack this is and what the attacker wants. No greeting, no hedging, no markdown." },
       { role: "user", content: "Host: " + i.host + "\nRequest: " + (i.path || "") + "\nCountry: " + (i.country || "?") + "\nNetwork: " + (i.asorg || "?") + "\nUser-agent: " + String(i.ua || "").slice(0, 80) + "\nSignals: " + String(i.reasons || "").slice(0, 300) + "\nListed on threat lists as: " + (why || "none") + "\nRule-based guess: " + fallback } ] })
       .then((r) => { const t = String((r && (r.response || r.result || "")) || "").replace(/\s+/g, " ").trim(); return t && t.length < 220 ? t : fallback; }).catch(() => fallback);
@@ -2810,10 +2834,10 @@ async function generateIpAnalysis(env, input) {
   if (!env.AI) return { text: fallback, source: "signal summary" };
   try {
     const prompt="Explain this web-security decision in plain English for a non-expert. Do not identify a person, do not claim intent, and do not invent facts. Use 2 or 3 short sentences. Mention the strongest signals and the recorded delivery outcome. Decoy means a local fake response, not origin access. Do not infer delivery from score alone. Data: "+JSON.stringify({decision:input.decision,score:input.summary?.maxScore,threat:input.summary?.threatScore,automation:input.summary?.automationScore,behavior:input.summary?.behaviorScore,hits:input.summary?.hits,mitigated:input.summary?.mitigated,network:input.network,flags:input.flags,reasons:input.reasons});
-    const answer=await env.AI.run("@cf/meta/llama-3.1-8b-instruct",{messages:[{role:"system",content:"You are a careful security dashboard explainer. Be factual, concise, and clear."},{role:"user",content:prompt}],max_tokens:180,temperature:0.2});
+    const answer=await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast",{messages:[{role:"system",content:"You are a careful security dashboard explainer. Be factual, concise, and clear."},{role:"user",content:prompt}],max_tokens:180,temperature:0.2});
     const text=String(answer?.response||"").trim();
     if (text) return { text, source: "Workers AI" };
-  } catch (e) {}
+  } catch (e) { console.error("IP AI failure", String(e?.message||e).slice(0,160)); }
   return { text: fallback, source: "signal summary" };
 }
 
@@ -2822,43 +2846,106 @@ function isNoiseTelemetry(request) {
   return false;
 }
 
-const ATTACK_INTELLIGENCE_PANEL = String.raw`<script>
-(function attackIntelligencePanel() {
-  const panel=document.createElement("section");
-  panel.style.cssText="margin:12px;padding:16px;border:1px solid currentColor;border-radius:8px;font:inherit";
-  const title=document.createElement("h2"); title.textContent="Attack intelligence · observe only";
-  title.style.cssText="margin:0 0 8px;font-size:20px"; panel.append(title);
-  const status=document.createElement("p"); status.setAttribute("role","status");
-  status.textContent="Grouping recorded suspicious requests…"; panel.append(status);
-  const list=document.createElement("div"); panel.append(list); document.body.prepend(panel);
-  const line=(parent,value,tag="div")=>{const el=document.createElement(tag);el.textContent=value;parent.append(el);return el};
-  const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),8000);
+const ATTACK_INTELLIGENCE_PANEL = String.raw`<style id="gateway-analyst-style">
+.ga{--ga-line:var(--ln,rgba(255,255,255,.08));--ga-muted:var(--mu,#8a95a4);--ga-text:var(--tx,#e9edf2);--ga-surface:var(--p2,#10151c);color:var(--ga-text);background:var(--p,#0b0f14);border:1px solid var(--ga-line);border-radius:14px;padding:14px 20px;margin:0;min-width:0;font:13px/1.45 var(--sf,system-ui)}
+.ga-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:8px}.ga-title{font-size:15px;font-weight:650;letter-spacing:-.01em}.ga-sub{font-size:12px;color:var(--ga-muted);margin-top:3px}.ga-head-right{display:flex;align-items:center;gap:12px}
+.ga-live{display:inline-flex;align-items:center;gap:7px;color:#83d9aa;background:rgba(77,211,150,.08);border:1px solid rgba(77,211,150,.2);border-radius:999px;padding:4px 9px;font-size:11px;white-space:nowrap}.ga-live:before{content:"";width:6px;height:6px;border-radius:50%;background:#59d79d;box-shadow:0 0 8px #59d79d}
+.ga-numbers{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:7px 0 9px;border-top:1px solid var(--ga-line);color:var(--ga-muted);font-size:11px}.ga-numbers b{color:var(--ga-text);font-weight:700;font-variant-numeric:tabular-nums;margin-right:3px}.ga-numbers .ga-origin b{color:var(--amb,#e9bc6b)}
+.ga-body{display:grid;grid-template-columns:minmax(230px,.78fr) minmax(0,1.22fr);gap:12px}.ga-feed,.ga-focus{border:1px solid var(--ga-line);border-radius:10px;background:var(--ga-surface);min-width:0}.ga-feed{display:flex;flex-direction:column;overflow:hidden}.ga-feed-top{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid var(--ga-line);font-size:11px;font-weight:650}.ga-feed-top span{color:var(--ga-muted);font-weight:400}
+.ga-items{overflow:auto;max-height:198px;scrollbar-color:#344657 transparent}.ga-item{width:100%;display:grid;grid-template-columns:3px minmax(0,1fr) auto;align-items:center;gap:10px;text-align:left;background:none;border:0;border-bottom:1px solid var(--ga-line);padding:7px 12px;color:var(--ga-text);font:inherit;cursor:pointer;min-height:46px}.ga-item:last-child{border-bottom:0}.ga-item:hover,.ga-item[aria-pressed="true"]{background:rgba(112,190,235,.075)}.ga-item:focus-visible,.ga-action:focus-visible,.ga-toggle:focus-visible{outline:2px solid var(--cy,#72c9e7);outline-offset:-2px}
+.ga-mark{height:27px;border-radius:4px;background:var(--cy,#72c9e7)}.ga-mark.warn{background:var(--amb,#e9bc6b)}.ga-mark.high{background:var(--red,#ff5c66)}.ga-item-main{min-width:0}.ga-item-main strong{display:block;font-size:11.5px;text-transform:capitalize;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ga-item-main small{display:block;color:var(--ga-muted);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ga-item-count{font-size:12px;font-weight:700;font-variant-numeric:tabular-nums}
+.ga-feed-foot{margin-top:auto;padding:8px 12px;border-top:1px solid var(--ga-line);display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--ga-muted);font-size:10.5px}.ga-toggle{background:transparent;border:0;color:var(--cy,#72c9e7);font:600 11px var(--sf,system-ui);cursor:pointer;padding:4px}
+.ga-focus{padding:12px 15px;min-height:210px}.ga-kicker{color:var(--cy,#72c9e7);font-size:10px;font-weight:750;letter-spacing:.1em;text-transform:uppercase}.ga-focus h3{font-size:17px;line-height:1.2;letter-spacing:-.02em;text-transform:capitalize;margin:4px 0 3px}.ga-target{font-size:11px;color:var(--ga-muted);margin-bottom:8px}.ga-facts{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.ga-fact{border:1px solid var(--ga-line);background:#0b1016;border-radius:7px;padding:5px 8px;color:var(--ga-muted);font-size:10.5px;white-space:nowrap}.ga-fact b{color:var(--ga-text);font-size:12px;margin-right:3px}.ga-outcome{border-left:2px solid var(--red,#ff5c66);background:rgba(255,92,102,.055);padding:7px 9px;border-radius:0 6px 6px 0;margin-bottom:7px;color:var(--ga-text);font-size:11.5px}.ga-outcome.warn{border-color:var(--amb,#e9bc6b);background:rgba(233,188,107,.06)}.ga-evidence{color:var(--ga-muted);font-size:11.5px;line-height:1.5;overflow-wrap:anywhere}.ga-evidence strong{color:var(--ga-text);font-weight:600}.ga-evidence code{color:#a3ccdc;font:11px var(--mf,monospace)}.ga-actions{display:flex;align-items:center;gap:12px;margin-top:9px}.ga-action{border:1px solid rgba(111,193,235,.34);border-radius:8px;background:linear-gradient(110deg,#153045,#192532);color:#d5f1ff;padding:7px 11px;font:600 11.5px var(--sf,system-ui);cursor:pointer}.ga-action:hover{border-color:var(--cy,#72c9e7);background:#1b3a50}.ga-action:disabled{opacity:.65;cursor:wait}.ga-actions small{color:var(--ga-muted);font-size:10.5px}
+.ga-report{margin-top:12px;border:1px solid rgba(96,194,237,.25);background:radial-gradient(circle at 0 0,rgba(48,151,205,.19),transparent 55%),#101a24;border-radius:9px;padding:12px 13px;box-shadow:inset 2px 0 #64cbed}.ga-report-top{display:flex;justify-content:space-between;align-items:center;gap:12px;color:#9edaff;font-size:10px;letter-spacing:.09em;text-transform:uppercase;font-weight:750}.ga-report-top span{color:var(--ga-muted);font-weight:500;letter-spacing:0;text-transform:none}.ga-report-grid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(170px,.6fr);gap:14px;margin-top:11px}.ga-report-label{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:#81a8bb;font-weight:750}.ga-report-body,.ga-report-next{font-size:12px;line-height:1.55;margin-top:4px}.ga-report-next{color:#bad4e2;border-left:1px solid rgba(150,205,230,.16);padding-left:14px}.ga-report-foot{font-size:10px;color:var(--ga-muted);margin-top:9px}.ga-report.loading .ga-report-body{height:32px;max-width:75%;border-radius:5px;background:linear-gradient(90deg,#1b2b37,#254458,#1b2b37);background-size:200% 100%;animation:ga-pulse 1.5s ease-in-out infinite;color:transparent}@keyframes ga-pulse{to{background-position-x:-200%}}
+.ga-proof{margin-top:5px;color:var(--ga-muted);font-size:11px}.ga-proof summary{cursor:pointer;color:var(--cy,#72c9e7);width:max-content}.ga-proof .ga-evidence{padding:3px 0 0 10px}.ga-how{border-top:1px solid var(--ga-line);margin-top:8px;padding-top:7px;color:var(--ga-muted);font-size:11px}.ga-how summary{cursor:pointer;list-style:none;width:max-content;color:var(--cy,#72c9e7)}.ga-how summary::-webkit-details-marker{display:none}.ga-how p{margin:8px 0 0;max-width:850px;line-height:1.55}
+@media(max-width:800px){.ga-body{grid-template-columns:1fr}.ga-items{max-height:172px}.ga-focus{min-height:0}.ga-head{gap:8px}.ga-sub{max-width:340px}.ga-numbers{gap:8px 13px}}@media(max-width:480px){.ga{padding:15px}.ga-head-right{align-self:flex-start}.ga-live{font-size:0;padding:7px}.ga-live:before{width:7px;height:7px}.ga-numbers{font-size:10px}.ga-actions{align-items:flex-start;flex-direction:column;gap:5px}.ga-report-grid{grid-template-columns:1fr}.ga-report-next{border-left:0;border-top:1px solid rgba(150,205,230,.16);padding:9px 0 0}}
+</style><script>
+(function attackIntelligencePanel(){
+  const main=document.querySelector(".tg .wrap");
+  const panel=document.createElement("section");panel.className=(main?"panel ":"")+"ga";panel.setAttribute("aria-label","Attack analyst");
+  const make=(parent,tag,className,text)=>{const el=document.createElement(tag);if(className)el.className=className;if(text!=null)el.textContent=String(text);parent.append(el);return el};
+  const head=make(panel,"header","ga-head");
+  const titleBox=make(head,"div");make(titleBox,"div","ga-title","Attack analyst");make(titleBox,"div","ga-sub","Observed patterns and outcomes across your sites");
+  const headRight=make(head,"div","ga-head-right");make(headRight,"span","ga-live","Observe only");
+  const numbers=make(panel,"div","ga-numbers");const status=make(numbers,"span",null,"Reading recorded activity…");status.setAttribute("role","status");
+  const body=make(panel,"div","ga-body");
+  const feed=make(body,"div","ga-feed"),feedTop=make(feed,"div","ga-feed-top");make(feedTop,"strong",null,"Incident patterns");make(feedTop,"span",null,"24 hours");
+  const items=make(feed,"div","ga-items");const feedFoot=make(feed,"div","ga-feed-foot");const feedNote=make(feedFoot,"span",null,"Worker observations only");const toggle=make(feedFoot,"button","ga-toggle","View all");toggle.type="button";toggle.hidden=true;
+  const focus=make(body,"article","ga-focus");
+  const how=make(panel,"details","ga-how");make(how,"summary",null,"How this analyst works  ↗");
+  make(how,"p",null,"Gateway rules record suspicious requests. The analyst labels path and signal patterns, groups them by site and technique after quiet periods, then counts IPs, unique paths, blocks, challenges and origin contact. Workers AI only writes an on-demand explanation from bounded facts. It does not inspect request bodies, decide blocks, or change rules.");
+  if(main)main.insertBefore(panel,main.querySelector(":scope > .panel"));else document.body.prepend(panel);
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);
   fetch("/api/incidents",{credentials:"same-origin",signal:controller.signal})
     .then(r=>{if(!r.ok)throw Error("HTTP "+r.status);return r.json()})
     .then(data=>{
       if(!data.available){status.textContent=data.reason||"Incident evidence unavailable.";return}
       const rows=data.incidents||[];
-      status.textContent="Last 24 hours · "+rows.length+" incident group(s) · existing security rules unchanged"+(data.capped?" · partial: only the latest 3,000 matching records":"")+(data.truncatedGroups?" · "+data.truncatedGroups+" older group(s) omitted":"")+". Worker observations only; Cloudflare edge events are separate.";
-      if(!rows.length){line(list,"No classified suspicious requests in the available records.");return}
-      for(const item of rows){
-        const card=document.createElement("details");card.style.cssText="padding:10px 0;border-top:1px solid currentColor";
-        const head=document.createElement("summary");head.textContent=item.type+" · "+item.host+" · "+item.requests+" recorded · "+new Date(item.last).toLocaleString();card.append(head);
-        line(card,item.target+" · "+item.distinctIps+" distinct IP(s) · "+item.blocked+" blocked · "+item.challenged+" challenged · "+item.originContacted+" reached origin"+(item.originUnknown?" · "+item.originUnknown+" origin outcomes unknown":""));
-        line(card,item.evidence);line(card,item.suggestion);
-        if(item.relatedTechniques?.length)line(card,"Overlapping IPs also probed: "+item.relatedTechniques.join(", ")+". Shared IPs do not prove a single actor.");
-        if(item.samplePaths?.length)line(card,"Recorded paths: "+item.samplePaths.slice(0,3).join(" · "));
-        if(item.originContacted)line(card,"Origin HTTP statuses: "+Object.entries(item.originStatuses||{}).map(([code,count])=>code+" ×"+count).join(", ")+". A response does not prove an exploit succeeded.");
-        const button=document.createElement("button");button.type="button";button.textContent="Explain incident";card.append(button);
-        const explanation=line(card,"");explanation.setAttribute("role","status");
-        button.onclick=async()=>{button.disabled=true;explanation.textContent="Analyzing recorded facts…";
-          try{const response=await fetch("/api/incident-analysis",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({id:item.id})});
-            const answer=await response.json();if(!response.ok)throw Error(answer.error||"HTTP "+response.status);
-            explanation.textContent=answer.text+" ("+answer.source+")";
-          }catch(error){explanation.textContent="Explanation unavailable: "+error.message;button.disabled=false}
-        };
-        list.append(card);
+      numbers.replaceChildren();
+      const stat=(n,label,cls="")=>{const el=make(numbers,"span",cls);make(el,"b",null,Number(n).toLocaleString());el.append(" "+label)};
+      stat(rows.length,"groups");stat(rows.reduce((n,r)=>n+Number(r.blocked||0),0),"blocked in shown groups");
+      stat(rows.reduce((n,r)=>n+Number(r.originContacted||0),0),"reached origin","ga-origin");
+      if(!rows.length){make(focus,"p","ga-evidence","No classified suspicious requests in the available records.");feedNote.textContent="No recent patterns";return}
+      const featured=[...rows].sort((a,b)=>(Number(b.originContacted>0)-Number(a.originContacted>0))||b.requests-a.requests||b.last-a.last)[0];
+      const ordered=[featured,...rows.filter(r=>r.id!==featured.id)];
+      let expanded=false,selected=featured;
+      const time=ms=>new Date(ms).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+      const tone=r=>r.originContacted||r.type==="possible exploit"?"high":r.type==="secret-file probe"||r.type==="software probing"?"warn":"";
+      function renderFeed(){
+        items.replaceChildren();
+        const shown=expanded?ordered:ordered.slice(0,3);
+        for(const row of shown){
+          const button=make(items,"button","ga-item");button.type="button";button.setAttribute("aria-pressed",String(row.id===selected.id));
+          make(button,"span","ga-mark "+tone(row));
+          const label=make(button,"span","ga-item-main");make(label,"strong",null,row.type);make(label,"small",null,row.host+" · "+time(row.last));
+          make(button,"span","ga-item-count",row.requests);
+          button.onclick=()=>{selected=row;renderFeed();renderFocus(row)};
+        }
+        toggle.hidden=ordered.length<=3;
+        toggle.textContent=expanded?"Show less":"View all "+ordered.length;
+        feedNote.textContent=(data.truncatedGroups?data.truncatedGroups+" older groups omitted · ":"")+"Worker observations";
       }
-    }).catch(error=>{status.textContent="Incident evidence unavailable ("+error.message+"). Existing rules are unaffected."})
+      function renderFocus(row){
+        focus.replaceChildren();
+        make(focus,"div","ga-kicker",row.originContacted?"Review origin activity":row.requests>=5?"Most active pattern":"Recorded pattern");
+        make(focus,"h3",null,row.type);
+        make(focus,"div","ga-target",row.host+" · "+row.target+" · last seen "+time(row.last));
+        const facts=make(focus,"div","ga-facts");
+        for(const [value,label] of [[row.requests,"requests"],[row.distinctIps,"IPs"],[row.distinctPaths??"—","paths"]]){
+          const chip=make(facts,"span","ga-fact");make(chip,"b",null,value);chip.append(" "+label);
+        }
+        if(row.durationMs>=1000){const chip=make(facts,"span","ga-fact");make(chip,"b",null,row.durationMs<60000?"<1":Math.ceil(row.durationMs/60000));chip.append(" "+(row.durationMs<60000?"minute":"minutes"))}
+        const result=row.originContacted?row.originContacted+" reached origin · check origin logs":row.originUnknown?row.originUnknown+" origin outcomes unknown":row.blocked===row.requests?"All recorded requests blocked before origin":"No confirmed origin contact";
+        make(focus,"div","ga-outcome"+(row.originContacted?" warn":""),result);
+        const clues=(row.targetHints||[]).filter(x=>x.name!=="other routes");
+        if(clues.length){const evidence=make(focus,"div","ga-evidence");make(evidence,"strong",null,"Target clues: ");evidence.append(clues.slice(0,3).map(x=>x.name+" ("+x.count+")").join(" · "))}
+        else {const evidence=make(focus,"div","ga-evidence");make(evidence,"strong",null,"Observed: ");evidence.append(row.evidence)}
+        if(row.samplePaths?.length||row.relatedTechniques?.length){const proof=make(focus,"details","ga-proof");make(proof,"summary",null,"Recorded evidence");
+          if(row.samplePaths?.length){const paths=make(proof,"div","ga-evidence");make(paths,"strong",null,"Sample paths: ");paths.append(row.samplePaths.slice(0,2).join(" · "))}
+          if(row.relatedTechniques?.length){const related=make(proof,"div","ga-evidence");make(related,"strong",null,"Also seen: ");related.append(row.relatedTechniques.join(", ")+" from overlapping IPs; shared IPs do not prove one actor.")}}
+        const actions=make(focus,"div","ga-actions");
+        const ask=make(actions,"button","ga-action","✦  Explain this pattern");ask.type="button";
+        make(actions,"small",null,"AI explains recorded facts; rules stay in control.");
+        ask.onclick=async()=>{
+          ask.disabled=true;
+          const report=make(focus,"div","ga-report loading");
+          const reportTop=make(report,"div","ga-report-top");make(reportTop,"strong",null,"✦  Analyst readout");const source=make(reportTop,"span",null,"Workers AI");
+          const grid=make(report,"div","ga-report-grid"),interpret=make(grid,"div");make(interpret,"div","ga-report-label","Interpretation");
+          const result=make(interpret,"div","ga-report-body","Reading grouped signals…");result.setAttribute("role","status");
+          const next=make(grid,"div");make(next,"div","ga-report-label","Next check");make(next,"div","ga-report-next",row.suggestion);
+          try{
+            const response=await fetch("/api/incident-analysis",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({id:row.id})});
+            const answer=await response.json();if(!response.ok)throw Error(answer.error||"HTTP "+response.status);
+            report.classList.remove("loading");
+            source.textContent=answer.source==="Workers AI"?"Workers AI":"Signal summary";
+            result.textContent=answer.text||"No explanation returned.";
+            make(report,"div","ga-report-foot","Model sees grouped target labels and counts. It cannot see request bodies or change rules.");
+          }catch(error){report.classList.remove("loading");source.textContent="Unavailable";result.textContent="Could not explain this incident: "+error.message;ask.disabled=false}
+        };
+      }
+      toggle.onclick=()=>{expanded=!expanded;renderFeed()};
+      renderFeed();renderFocus(featured);
+    }).catch(error=>{status.textContent="Incident evidence unavailable ("+error.message+").";})
     .finally(()=>clearTimeout(timer));
 })();
 </script>`;
@@ -2870,9 +2957,10 @@ async function dashboard(request, env, ctx) {
   if (!actor) return new Response("Forbidden", { status: 403 });
   const url = new URL(request.url);
   const readOnly = request.method === "GET" || request.method === "HEAD";
+  const analysisOnly = request.method === "POST" && (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis");
   const expectedAdmin = String(env.OPERATOR_EMAIL || "").trim().toLowerCase();
   if (url.pathname.startsWith("/api/") && !readOnly) {
-    if (!expectedAdmin || String(actor.email || "").trim().toLowerCase() !== expectedAdmin) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
+    if (!analysisOnly && (!expectedAdmin || String(actor.email || "").trim().toLowerCase() !== expectedAdmin)) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
     const origin = request.headers.get("origin");
     if (origin !== url.origin) return Response.json({ error:"Open the dashboard before making changes." }, { status:403, headers:{"cache-control":"no-store"} });
   }
