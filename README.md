@@ -158,7 +158,7 @@ Runs on the 30-minute schedule after threat memory, outside request handling. Ta
 
 - Enforcement is `off`. Auto-activation and campaign alerts are off. Nothing changes real traffic until the operator turns it on.
 - Policies only tighten a decision. Manual overrides, solved challenges and verified crawlers are never affected.
-- Policies expire (rate limit 1 hour, block 6 hours) and roll back if legitimate traffic matches.
+- Every adaptive rule must pass historical replay, Jeff AI's narrowness/safety review, and shadow testing before an operator can activate it. Jeff AI can only veto a candidate; it cannot create, broaden, activate, or renew a rule. Policies expire (rate limit 1 hour, block 6 hours) and roll back if legitimate traffic matches.
 - The kill switch empties the live policy list. KV propagation and caching mean it can take about 90 seconds.
 
 ### Limits
