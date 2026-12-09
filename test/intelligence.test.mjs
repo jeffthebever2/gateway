@@ -84,7 +84,7 @@ test('tries stored-key providers in order, then Workers AI, then recorded facts'
       return provider === working ? Response.json({ choices:[{ message:{ content:'from stored' } }] }) : new Response('no', { status:404 });
     } }) } };
   assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from stored', source:'Mistral' });
-  assert.deepEqual(asked, ['groq', 'google-ai-studio', 'mistral']);
+  assert.deepEqual(asked, ['openrouter', 'groq', 'google-ai-studio', 'mistral']);
   working = '';
   assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from workers', source:'Workers AI' });
   env.AI.run = async () => { throw new Error('down'); };
