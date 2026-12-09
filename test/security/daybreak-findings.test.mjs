@@ -125,3 +125,18 @@ test('IP overlay includes source provenance and report state',async()=>{
   assert(patched.includes('Registered network:'));
   assert(patched.includes('Abuse report:'));
 });
+
+test('framework credential callback is not a sensitive file probe',()=>{
+  const evidence=(method,path)=>worker.requestEvidence(new URL(path,'https://app.example'),method);
+  assert.equal(evidence('POST','/api/auth/callback/credentials').suspicious,false);
+  assert.equal(evidence('POST','/api/auth/callback/credentials?next=%2Fhome').suspicious,false);
+  assert.equal(evidence('GET','/api/auth/callback/credentials').probe,true);
+  assert.equal(evidence('GET','/credentials.json').probe,true);
+  assert.equal(evidence('POST','/credentials.json').probe,true);
+  assert.equal(evidence('POST','/other/credentials').probe,true);
+  assert.equal(evidence('POST','/api/auth/callback/%63redentials').probe,true);
+  assert.equal(evidence('POST','/api/auth/callback/credentials?cmd=test').suspiciousText,true);
+  assert.equal(evidence('TRACE','/api/auth/callback/credentials').abnormalMethod,true);
+  assert.equal(evidence('POST','/api/auth/callback/credentials?x='+('a'.repeat(17000))).urlTooLong,true);
+  assert.equal(evidence('GET','/.env').probe,true);
+});
