@@ -1,0 +1,159 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { updateThreatMemory, runIntelligence, readIntelligence, intelligenceAction, scoreHour, detectPatterns, matchAdaptivePolicy,
+  redactForInference, investigateWithAI, trainModel, normalizeSettings, RateLimiter } from '../src/worker.js';
+
+const HOUR = 3600e3, DAY = 86400e3, now = Math.floor(Date.now() / HOUR) * HOUR + 60000;
+
+function d1() {
+  const db = new DatabaseSync(':memory:');
+  const dir = new URL('../migrations/', import.meta.url);
+  for (const f of readdirSync(dir).sort()) db.exec(readFileSync(new URL(f, dir), 'utf8'));
+  const prepare = (sql, args = []) => ({
+    bind: (...a) => prepare(sql, a),
+    all: async () => ({ results: db.prepare(sql).all(...args) }),
+    first: async () => db.prepare(sql).get(...args) ?? null,
+    run: async () => db.prepare(sql).run(...args),
+  });
+  const DB = { prepare, async batch(list) {
+    db.exec('BEGIN');
+    try { const out = []; for (const s of list) out.push(await s.all()); db.exec('COMMIT'); return out; }
+    catch (e) { db.exec('ROLLBACK'); throw e; }
+  } };
+  const kv = new Map();
+  const INTEL = { get: async (k, type) => kv.has(k) ? (type === 'json' ? JSON.parse(kv.get(k)) : kv.get(k)) : null, put: async (k, v) => void kv.set(k, v) };
+  const add = (ts, ip, path, extra = {}) => {
+    const row = { ts, ip, path, host:'audit.example', action:'block', status:403, reasons:'threat:probe path +45', suspicious:1, origin_contacted:0, weight:1, ja4:'', fingerprint:'', ...extra };
+    db.prepare(`INSERT INTO events (${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`).run(...Object.values(row));
+  };
+  const one = (sql) => db.prepare(sql).get();
+  return { db, env:{ DB, INTEL }, kv, add, one };
+}
+function limiter() {
+  const store = new Map();
+  const storage = { get: async (k) => structuredClone(store.get(k)), put: async (k, v) => void store.set(k, structuredClone(v)), transaction: (fn) => fn(storage) };
+  const gate = Object.assign(Object.create(RateLimiter.prototype), { ctx:{ storage } });
+  return { gate, RATE:{ idFromName: (n) => n, get: () => gate } };
+}
+const hour = (extra) => ({ requests:100, suspicious:2, sources:10, paths:8, origin_4xx:1, origin_5xx:0, exploit:0, anomalous:0, ...extra });
+
+test('baseline learns first, then flags a spike and ignores earlier anomalies', () => {
+  const history = Array.from({ length:60 }, (_, i) => hour({ requests:90 + i % 20 }));
+  assert.equal(scoreHour(hour({ requests:5000 }), history.slice(0, 10)).anomalous, 0);
+  assert.equal(scoreHour(hour(), history).anomalous, 0);
+  assert.equal(scoreHour(hour({ requests:5000 }), history).anomalous, 1);
+  const poisoned = [...history, ...Array.from({ length:200 }, () => hour({ requests:5000, anomalous:1 }))];
+  assert.equal(scoreHour(hour({ requests:5000 }), poisoned).anomalous, 1);
+  assert.equal(scoreHour(hour({ exploit:0 }), history).exploit_score, 0);
+  assert.ok(scoreHour(hour({ exploit:20 }), history).exploit_score > 30);
+});
+
+test('finds distributed, low-and-slow and escalating activity', () => {
+  const row = (ts, ip, path, extra) => ({ ts, ip, path:'GET ' + path, host:'a.example', suspicious:1, reasons:'', origin_contacted:0, status:403, ...extra });
+  const kinds = detectPatterns([
+    ...Array.from({ length:6 }, (_, i) => row(now - i, '203.0.113.' + i, '/.env')),
+    ...Array.from({ length:5 }, (_, i) => row(now - i * HOUR, '198.51.100.1', '/odd')),
+    row(now - 1000, '198.51.100.2', '/wp-admin'), row(now - 500, '198.51.100.2', '/a/../etc/passwd', { origin_contacted:1, status:200 }),
+  ]).map((f) => f.kind);
+  for (const k of ['distributed','low-and-slow','escalating-sequence','origin-success']) assert.ok(kinds.includes(k), k);
+});
+
+test('redacts before inference and keeps budgets with a reserve for critical work', async () => {
+  const out = redactForInference('a@b.com 203.0.113.9 2001:db8::1 password=hunter2 ' + 'x'.repeat(40));
+  for (const secret of ['a@b.com', '203.0.113.9', '2001:db8', 'hunter2', 'xxxxxxxx']) assert.ok(!out.includes(secret), secret);
+  const { gate } = limiter();
+  let ok = 0; while (await gate.reserveInference('dashboard', 100)) ok++;
+  assert.equal(ok, 10);
+  ok = 0; while (await gate.reserveInference('critical', 100)) ok++;
+  assert.equal(ok, 70); // 5,000 plus the 2,000 reserve
+  assert.equal(await gate.reserveInference('reserve', 100), false);
+});
+
+test('falls back from Groq to Workers AI to recorded facts', async (t) => {
+  const { RATE } = limiter();
+  t.mock.method(globalThis, 'fetch', async () => new Response('no', { status:500 }));
+  const env = { RATE, GROQ_API_KEY:'test', AI:{ run: async () => ({ response:'from workers' }) } };
+  assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from workers', source:'Workers AI' });
+  env.AI.run = async () => { throw new Error('down'); };
+  assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'plain', source:'recorded signals' });
+});
+
+test('settings default to safe values', () => {
+  const s = normalizeSettings({ adaptiveMode:'yes', autoActivate:'true', alerts:1 });
+  assert.deepEqual([s.adaptiveMode, s.autoActivate, s.alerts, s.killSwitch], ['off', false, false, false]);
+});
+
+test('policy lifecycle: propose, shadow, activate, enforce scope, roll back, kill switch', async () => {
+  const { env, add, one } = d1();
+  for (let i = 0; i < 30; i++) add(now - 2 * HOUR + i, '45.83.64.10', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
+  await updateThreatMemory(env, now);
+  assert.deepEqual((await runIntelligence(env, now)).failed, []);
+  assert.equal(one('SELECT COUNT(*) AS n FROM it_policies').n, 0, 'nothing is proposed while mode is off');
+  await intelligenceAction(env, { op:'settings', settings:{ adaptiveMode:'enforce' } }, now);
+  await runIntelligence(env, now);
+  const policy = one("SELECT * FROM it_policies WHERE kind='ip' AND state='shadow'");
+  assert.ok(policy, 'replayed proposal starts in shadow');
+  assert.deepEqual(await env.INTEL.get('intel:policies', 'json') ?? [], [], 'shadow does not enforce');
+
+  assert.deepEqual(await intelligenceAction(env, { op:'policy', id:policy.id, decision:'activate' }, now), { ok:true });
+  const live = await env.INTEL.get('intel:policies', 'json');
+  const hit = { ip:'45.83.64.10', host:'audit.example', path:'/anything' };
+  assert.ok(matchAdaptivePolicy(live, hit, now));
+  assert.equal(matchAdaptivePolicy(live, { ...hit, ip:'45.83.64.11' }, now), null);
+  assert.equal(matchAdaptivePolicy(live, { ...hit, host:'other.example' }, now), null);
+  assert.equal(matchAdaptivePolicy(live, hit, now + DAY), null, 'expires');
+
+  await intelligenceAction(env, { op:'settings', settings:{ killSwitch:true } }, now);
+  assert.deepEqual(await env.INTEL.get('intel:policies', 'json'), []);
+  await intelligenceAction(env, { op:'settings', settings:{ killSwitch:false } }, now);
+  add(now + 1000, '45.83.64.10', 'GET /', { action:'verified', suspicious:0, status:200, reasons:'' });
+  await runIntelligence(env, now + 2000);
+  assert.equal(one(`SELECT state FROM it_policies WHERE id='${policy.id}'`).state, 'rolled_back');
+  assert.deepEqual((await env.INTEL.get('intel:policies', 'json')).filter((p) => p.id === policy.id), []);
+
+  const seen = await readIntelligence(env, now + 2000);
+  assert.ok(seen.available && seen.investigations[0].objective);
+  assert.deepEqual(await intelligenceAction(env, { op:'label', id:seen.investigations[0].id, verdict:'malicious' }, now), { ok:true });
+  assert.equal((await readIntelligence(env, now + 2000)).accuracy.reviewed, 1);
+});
+
+test('replay rejects a source that also has legitimate traffic', async () => {
+  const { env, add, one } = d1();
+  add(now - 3 * HOUR, '45.83.64.20', 'GET /', { action:'allow', suspicious:0, status:200, origin_contacted:1, reasons:'' });
+  for (let i = 0; i < 30; i++) add(now - 2 * HOUR + i, '45.83.64.20', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
+  await updateThreatMemory(env, now);
+  await intelligenceAction(env, { op:'settings', settings:{ adaptiveMode:'shadow' } }, now);
+  await runIntelligence(env, now);
+  assert.equal(one("SELECT state FROM it_policies WHERE kind='ip'").state, 'rejected');
+});
+
+test('model trains only with enough labels of both kinds and is judged on held-out data', () => {
+  const sample = (y, i) => ({ x:[y ? 0.9 : 0.1, i % 5 / 10], y });
+  assert.equal(trainModel(Array.from({ length:30 }, (_, i) => sample(1, i))), null);
+  const result = trainModel([1, 0].flatMap((y) => Array.from({ length:24 }, (_, i) => sample(y, i))));
+  assert.equal(result.metrics.samples, 12);
+  assert.ok(result.metrics.accuracy > 0.9);
+});
+
+test('request path: an active policy blocks its own target and leaves other paths alone', async (t) => {
+  const { default: gateway } = await import('../src/worker.js');
+  t.mock.method(globalThis, 'fetch', async () => new Response('origin', { status:200 }));
+  const policies = [{ id:'pol-test', host:'scotthome.xyz', kind:'path', value:'/targeted', action:'block', expires:Date.now() + HOUR }];
+  const store = { 'config:trap-hosts':[], 'intel:policies':policies };
+  const INTEL = { get: async (k) => store[k] ?? null, put: async () => {}, list: async () => ({ keys:[] }), delete: async () => {} };
+  const REQ = { writeDataPoint: (p) => process.env.DBG && console.log(JSON.stringify(p.blobs)) };
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+  const visit = async (path) => {
+    const request = new Request('https://scotthome.xyz' + path, { headers:{ 'user-agent':ua, 'cf-connecting-ip':'73.10.20.30', accept:'text/html,application/xhtml+xml,*/*;q=0.8', 'accept-language':'en-US,en;q=0.9', 'accept-encoding':'gzip, br', 'sec-fetch-mode':'navigate', 'sec-fetch-dest':'document', 'sec-fetch-site':'none', 'sec-ch-ua':'"Chromium";v="158", "Google Chrome";v="158"', 'sec-ch-ua-mobile':'?0', 'sec-ch-ua-platform':'"Windows"' } });
+    Object.defineProperty(request, 'cf', { value:{ colo:'ORD', asn:7922, country:'US', asOrganization:'Comcast Cable', tlsVersion:'TLSv1.3', httpProtocol:'HTTP/2' } });
+    const waiting = [];
+    const response = await gateway.fetch(request, { INTEL, REQ, DASH_HOST:'gw.example' }, { waitUntil:(p) => waiting.push(p), passThroughOnException() {} });
+    await Promise.allSettled(waiting);
+    return response.status;
+  };
+  const untouched = await visit('/other');
+  assert.notEqual(untouched, 403);
+  assert.equal(await visit('/targeted'), 403);
+});

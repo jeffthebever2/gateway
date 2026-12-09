@@ -1532,7 +1532,7 @@ async function explainAttackIncident(env, incident) {
   try {
     // Only fixed categories and bounded numerical facts go to the model. Never pass
     // attacker-controlled paths, query strings, headers or request bodies as instructions.
-    const response = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages:[
+    const response = await meteredAI(env, "dashboard", { messages:[
       {role:"system",content:"Write one short plain-English sentence about the observed URL target categories and the breadth or timing of this pattern. Say what they are consistent with, not what the actor intended. Name at most two of the most frequent specific targetHints; skip 'other routes'. Example style: 'Requests for PHP-style and backup URLs across many different paths in minutes look consistent with automated scanning.' Do not say 'as URL names', quote the labels, refer to JSON fields, list all counts, or discuss origin, HTTP responses, next steps or vulnerabilities. URL names do not prove software is installed; overlapping IPs do not prove one actor. Do not claim intent, a vulnerability, attribution, or complete coverage."},
       {role:"user",content:JSON.stringify(facts)}], max_tokens:150, temperature:0.1 });
     const text = String(response?.response || "").trim().slice(0,1000);
@@ -1729,6 +1729,714 @@ async function readThreatMemory(env, now = Date.now()) {
       evidence:indicators.filter(i => i.campaign_id === c.id).map(({ campaign_id, ...i }) => i) })) };
 }
 
+/* ---------- Adaptive intelligence ---------- */
+// Everything here runs on the schedule, outside the request path, except matchAdaptivePolicy.
+// Existing rules never depend on it. Enforcement is off until the operator turns it on.
+const IT_HOUR = 3600e3, IT_DAY = 86400e3;
+const IT_DEFAULTS = Object.freeze({ adaptiveMode:"off", autoActivate:false, aiEnabled:true, alerts:false, killSwitch:false, technologies:[] });
+const IT_SETTINGS_KEY = "intel:settings", IT_POLICY_KEY = "intel:policies";
+const itParse = (text, fallback) => { try { return JSON.parse(text) ?? fallback; } catch { return fallback; } };
+const itAll = async (env, sql, ...args) => (await env.DB.prepare(sql).bind(...args).all()).results || [];
+const itClamp = (n) => Math.max(0, Math.min(100, Math.round(n)));
+
+function normalizeSettings(input) {
+  const s = { ...IT_DEFAULTS, ...(input && typeof input === "object" ? input : {}) };
+  return {
+    adaptiveMode:["off","shadow","enforce"].includes(s.adaptiveMode) ? s.adaptiveMode : "off",
+    autoActivate:s.autoActivate === true, aiEnabled:s.aiEnabled !== false, alerts:s.alerts === true, killSwitch:s.killSwitch === true,
+    technologies:(Array.isArray(s.technologies) ? s.technologies : []).map(t => String(t).trim().toLowerCase()).filter(t => /^[a-z0-9 ._-]{3,40}$/.test(t)).slice(0, 20),
+  };
+}
+async function readSettings(env) { return normalizeSettings(await env.INTEL.get(IT_SETTINGS_KEY, "json").catch(() => null)); }
+
+/* Phase 2: statistics only, no model calls. */
+function robustZ(value, samples) {
+  const median = (list) => { const s = [...list].sort((a,b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const mid = median(samples), mad = median(samples.map(x => Math.abs(x - mid)));
+  return 0.6745 * (value - mid) / (mad || Math.max(1, Math.sqrt(mid)));
+}
+// Anomalous hours are left out of later baselines so an attack cannot teach the gateway that it is normal.
+function scoreHour(row, history) {
+  const clean = history.filter(h => !h.anomalous);
+  const learning = clean.length < 48;
+  const z = learning ? 0 : Math.max(...["requests","suspicious","sources","paths","origin_4xx","origin_5xx"].map(k => robustZ(row[k], clean.map(h => h[k]))));
+  const behavior_score = itClamp(z * 12);
+  const exploit_score = row.exploit ? itClamp(30 + 10 * Math.log2(1 + row.exploit) + 40 * Math.min(1, row.exploit / Math.max(1, row.requests))) : 0;
+  return { behavior_score, exploit_score, anomalous:!learning && z >= 5 && row.requests >= 20 ? 1 : 0 };
+}
+async function rollupHours(env, now) {
+  const end = Math.floor(now / IT_HOUR);
+  const last = Number((await itAll(env, "SELECT value FROM it_state WHERE key='hour'"))[0]?.value) || end - 168;
+  const from = Math.max(last, end - 168), to = Math.min(end, from + 48);
+  if (to <= from) return 0;
+  const rows = await itAll(env, `SELECT host, CAST(ts/3600000 AS INTEGER) AS hour, SUM(weight) AS requests,
+      SUM(CASE WHEN suspicious=1 THEN weight ELSE 0 END) AS suspicious,
+      SUM(CASE WHEN action IN ('block','challenge','rate-limit','reject') THEN weight ELSE 0 END) AS mitigated,
+      COUNT(DISTINCT ip) AS sources, COUNT(DISTINCT path) AS paths,
+      SUM(CASE WHEN reasons LIKE '%exploit%' OR reasons LIKE '%unsafe content%' THEN weight ELSE 0 END) AS exploit,
+      SUM(CASE WHEN origin_contacted=1 AND status BETWEEN 200 AND 399 THEN weight ELSE 0 END) AS origin_ok,
+      SUM(CASE WHEN origin_contacted=1 AND status BETWEEN 400 AND 499 THEN weight ELSE 0 END) AS origin_4xx,
+      SUM(CASE WHEN origin_contacted=1 AND status >= 500 THEN weight ELSE 0 END) AS origin_5xx
+    FROM events WHERE ts >= ? AND ts < ? AND host <> '' AND COALESCE(fingerprint,'') NOT LIKE 'drill:%' AND ${MONITOR_D1} GROUP BY host, hour`, from * IT_HOUR, to * IT_HOUR);
+  const history = await itAll(env, "SELECT * FROM it_hourly WHERE hour >= ? AND hour < ? ORDER BY hour", from - 336, from);
+  const hosts = [...new Set([...history, ...rows].map(r => r.host))].slice(0, 40);
+  const byKey = new Map(rows.map(r => [r.host + "|" + r.hour, r])), byHost = new Map(hosts.map(h => [h, history.filter(r => r.host === h)])), out = [];
+  const zero = { requests:0, suspicious:0, mitigated:0, sources:0, paths:0, exploit:0, origin_ok:0, origin_4xx:0, origin_5xx:0 };
+  for (let hour = from; hour < to; hour++) for (const host of hosts) {
+    const seen = byKey.get(host + "|" + hour), past = byHost.get(host);
+    if (!seen && !past.length) continue; // Not observed yet: unknown, not zero.
+    const row = { ...zero, ...seen, host, hour };
+    Object.assign(row, scoreHour(row, past.filter(r => r.hour >= hour - 336)));
+    past.push(row); out.push(row);
+  }
+  const columns = ["host","hour",...Object.keys(zero),"behavior_score","exploit_score","anomalous"];
+  await env.DB.batch([
+    env.DB.prepare(`INSERT OR REPLACE INTO it_hourly (${columns}) SELECT ${columns.map(c => "value->>'" + c + "'")} FROM json_each(?)`).bind(JSON.stringify(out)),
+    env.DB.prepare("INSERT OR REPLACE INTO it_state (key,value) VALUES ('hour',?)").bind(String(to)),
+    env.DB.prepare("DELETE FROM it_hourly WHERE hour < ?").bind(end - 720),
+  ]);
+  return out.length;
+}
+
+// Distributed, low-and-slow, origin-reaching and escalating patterns in the last 24 hours of suspicious events.
+function detectPatterns(rows) {
+  const paths = new Map(), sources = new Map(), found = [];
+  const pathOf = (r) => String(r.path || "").replace(/^[A-Z]+\s+/, "").split("?", 1)[0].slice(0, 160);
+  for (const r of [...rows].sort((a,b) => a.ts - b.ts)) {
+    const category = classifyAttackEvent(r); if (!category) continue;
+    const pk = r.host + "|" + pathOf(r), p = paths.get(pk) || { host:r.host, path:pathOf(r), ips:new Set(), n:0, first:r.ts, last:r.ts };
+    p.ips.add(r.ip); p.n++; p.last = r.ts; paths.set(pk, p);
+    const sk = r.host + "|" + r.ip, s = sources.get(sk) || { host:r.host, ip:r.ip, hours:new Map(), types:[], times:[], n:0, ok:0, first:r.ts, last:r.ts };
+    const hour = Math.floor(r.ts / IT_HOUR); s.hours.set(hour, (s.hours.get(hour) || 0) + 1); s.n++; s.last = r.ts;
+    if (s.types[s.types.length - 1] !== category.type && s.types.length < 8) { s.types.push(category.type); s.times.push(r.ts); }
+    sources.set(sk, s);
+    if (Number(r.origin_contacted) === 1 && Number(r.status) >= 200 && Number(r.status) < 300) found.push({ kind:"origin-success", host:r.host, key:pathOf(r), first:r.ts, last:r.ts, detail:{ path:pathOf(r), status:Number(r.status), note:"A suspicious request received a success status. Check the origin; this does not prove an exploit." } });
+  }
+  for (const p of paths.values()) if (p.ips.size >= 5 && p.n / p.ips.size <= 3) found.push({ kind:"distributed", host:p.host, key:p.path, first:p.first, last:p.last, detail:{ path:p.path, sources:p.ips.size, requests:p.n } });
+  for (const s of sources.values()) {
+    if (s.hours.size >= 4 && Math.max(...s.hours.values()) <= 3) found.push({ kind:"low-and-slow", host:s.host, key:s.ip, first:s.first, last:s.last, detail:{ ip:s.ip, activeHours:s.hours.size, requests:s.n } });
+    const recon = s.types.findIndex(t => t === "path scanning" || t === "software probing");
+    const attack = s.types.findIndex((t,i) => i > recon && (t === "possible exploit" || t === "traversal attempt" || t === "login probing"));
+    if (recon >= 0 && attack > recon && s.times[attack] - s.times[recon] <= IT_HOUR) found.push({ kind:"escalating-sequence", host:s.host, key:s.ip, first:s.first, last:s.last, detail:{ ip:s.ip, sequence:s.types } });
+  }
+  const unique = new Map();
+  for (const f of found) unique.set(f.kind + "|" + f.host + "|" + f.key, f);
+  return [...unique.entries()].slice(0, 100).map(([id, { key, ...f }]) => ({ id:id.slice(0, 250), ...f, detail:JSON.stringify(f.detail) }));
+}
+
+/* Phase 6: what the sites actually expose. Request bodies are not logged, so schemas are not learned. */
+const endpointPath = (path) => String(path).split("?", 1)[0].split("/").map(part => /^\d+$|^[0-9a-f]{8,}(-[0-9a-f]{4,})*$/i.test(part) ? ":id" : part).join("/").slice(0, 160);
+async function updatePatternsAndEndpoints(env, now) {
+  const rows = await itAll(env, `SELECT ts,ip,host,path,action,status,reasons,origin_contacted,suspicious,fingerprint FROM events
+    WHERE ts > ? AND (suspicious=1 OR action='decoy' OR reasons LIKE '%probe%' OR reasons LIKE '%exploit%') AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 3000`, now - IT_DAY);
+  const findings = detectPatterns(rows);
+  const cursor = Number((await itAll(env, "SELECT value FROM it_state WHERE key='endpoint_ts'"))[0]?.value) || 0;
+  const good = await itAll(env, `SELECT ts,host,path,weight FROM events WHERE ts > ? AND origin_contacted=1 AND COALESCE(suspicious,0)=0 AND status BETWEEN 200 AND 399 ORDER BY ts LIMIT 2000`, cursor);
+  const endpoints = new Map();
+  for (const r of good) {
+    const m = /^([A-Z]{3,10})\s+(\/\S*)/.exec(String(r.path || "")); if (!m) continue;
+    const path = endpointPath(m[2]), key = r.host + "|" + path + "|" + m[1], e = endpoints.get(key) || { host:r.host, path, method:m[1], first:r.ts, last:r.ts, hits:0 };
+    e.last = r.ts; e.hits += Number(r.weight) || 1; endpoints.set(key, e);
+  }
+  // Methods never seen on a well-established endpoint.
+  const known = await itAll(env, "SELECT host,path,method,hits FROM it_endpoints");
+  for (const r of rows) {
+    const m = /^([A-Z]{3,10})\s+(\/\S*)/.exec(String(r.path || "")); if (!m || ["GET","HEAD","OPTIONS"].includes(m[1])) continue;
+    const same = known.filter(e => e.host === r.host && e.path === endpointPath(m[2]));
+    if (same.reduce((n,e) => n + e.hits, 0) >= 50 && !same.some(e => e.method === m[1])) findings.push({ id:"unexpected-method|" + r.host + "|" + m[1] + " " + endpointPath(m[2]), kind:"unexpected-method", host:r.host, first:r.ts, last:r.ts, detail:JSON.stringify({ method:m[1], path:endpointPath(m[2]) }) });
+  }
+  const writes = [
+    env.DB.prepare(`INSERT INTO it_findings (id,kind,host,first_seen,last_seen,detail) SELECT value->>'id',value->>'kind',value->>'host',value->>'first',value->>'last',value->>'detail' FROM json_each(?) WHERE true
+      ON CONFLICT(id) DO UPDATE SET last_seen=MAX(last_seen,excluded.last_seen),detail=excluded.detail`).bind(JSON.stringify([...new Map(findings.map(f => [f.id, f])).values()])),
+    env.DB.prepare("DELETE FROM it_findings WHERE last_seen < ?").bind(now - 7 * IT_DAY),
+    env.DB.prepare(`INSERT INTO it_endpoints (host,path,method,first_seen,last_seen,hits) SELECT value->>'host',value->>'path',value->>'method',value->>'first',value->>'last',value->>'hits' FROM json_each(?) WHERE true
+      ON CONFLICT(host,path,method) DO UPDATE SET last_seen=excluded.last_seen,hits=hits+excluded.hits`).bind(JSON.stringify([...endpoints.values()].slice(0, 500))),
+    env.DB.prepare("DELETE FROM it_endpoints WHERE last_seen < ?").bind(now - 30 * IT_DAY),
+  ];
+  if (good.length) writes.push(env.DB.prepare("INSERT OR REPLACE INTO it_state (key,value) VALUES ('endpoint_ts',?)").bind(String(good[good.length - 1].ts)));
+  await env.DB.batch(writes);
+}
+
+const IT_TECH_PATHS = [["wordpress", /\/(wp-|xmlrpc\.php)/], ["phpmyadmin", /phpmyadmin/], ["spring", /\/actuator/], ["phpunit", /phpunit/], ["apache", /\/cgi-bin/], ["git", /\/\.git/]];
+function relevantTechnologies(paths, technologies) {
+  return IT_TECH_PATHS.filter(([name, re]) => technologies.some(t => t.includes(name)) && paths.some(p => re.test(p))).map(([name]) => name);
+}
+// CISA KEV and FIRST EPSS, once a day, only for technologies the operator says are in use.
+async function updateVulnerabilities(env, settings, now) {
+  if (!settings.technologies.length) return;
+  const last = (await itAll(env, "SELECT value FROM it_state WHERE key='kev'"))[0]?.value;
+  const signature = new Date(now).toISOString().slice(0, 10) + "|" + settings.technologies.join(",");
+  if (last === signature) return;
+  const feed = await fetch("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", { signal:AbortSignal.timeout(15000) });
+  if (!feed.ok) throw new Error("KEV " + feed.status);
+  const word = (t, text) => (" " + text.toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ").includes(" " + t + " ");
+  const matches = [];
+  for (const v of (await feed.json()).vulnerabilities || []) {
+    const tech = settings.technologies.find(t => word(t, v.vendorProject + " " + v.product));
+    if (tech && /^CVE-\d{4}-\d{4,}$/.test(v.cveID)) matches.push({ cve:v.cveID, tech, name:String(v.vulnerabilityName || "").slice(0, 160), added:String(v.dateAdded || "").slice(0, 10), ransomware:v.knownRansomwareCampaignUse === "Known" ? 1 : 0, epss:null });
+  }
+  const top = matches.sort((a,b) => b.added.localeCompare(a.added)).slice(0, 100);
+  if (top.length) {
+    const r = await fetch("https://api.first.org/data/v1/epss?cve=" + top.map(v => v.cve).join(","), { signal:AbortSignal.timeout(15000) }).catch(() => null);
+    const scores = r?.ok ? new Map(((await r.json()).data || []).map(x => [x.cve, Number(x.epss)])) : new Map();
+    for (const v of top) v.epss = scores.get(v.cve) ?? null;
+  }
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM it_vulns"),
+    env.DB.prepare("INSERT INTO it_vulns (cve,tech,name,added,ransomware,epss) SELECT value->>'cve',value->>'tech',value->>'name',value->>'added',value->>'ransomware',value->>'epss' FROM json_each(?)").bind(JSON.stringify(top)),
+    env.DB.prepare("INSERT OR REPLACE INTO it_state (key,value) VALUES ('kev',?)").bind(signature),
+  ]);
+}
+
+/* Phase 3: providers, budgets, redaction. Allocation of a 10,000 neuron day. Costs are deliberate over-estimates. */
+const NEURON_BUDGET = Object.freeze({ critical:5000, emerging:2000, dashboard:1000, reserve:2000 });
+const NEURON_COST = 100;
+const WORKERS_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+// Used for the older explanation calls so all Workers AI use is counted against one budget.
+async function meteredAI(env, category, args) {
+  if (env.RATE) {
+    const gate = env.RATE.get(env.RATE.idFromName("inference-budget"));
+    if (!await gate.reserveInference(category, NEURON_COST)) throw new Error("AI budget reached");
+  }
+  return env.AI.run(WORKERS_AI_MODEL, args);
+}
+function redactForInference(text) {
+  return String(text)
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip]")
+    .replace(/\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b/gi, "[ip]")
+    .replace(/\b(?:bearer|token|key|secret|password)\b\s*[:=]\s*\S+/gi, "[secret]")
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[token]")
+    .slice(0, 4000);
+}
+// Groq first when a key is set, Workers AI as backup, recorded facts if neither answers.
+async function investigateWithAI(env, category, facts, fallback) {
+  const gate = env.RATE?.get(env.RATE.idFromName("inference-budget"));
+  if (!gate) return { text:fallback, source:"recorded signals" };
+  const messages = [
+    { role:"system", content:"Summarize this observed web-security campaign in at most 2 short sentences of everyday English that a non-technical person understands. Use only the JSON facts. Do not claim intent, attribution, a vulnerability or a successful exploit." },
+    { role:"user", content:redactForInference(JSON.stringify(facts)) }];
+  if (env.GROQ_API_KEY && await gate.reserveProvider("groq", 200).catch(() => false)) {
+    try {
+      const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
+      const r = await fetch("https://api.groq.com/openai/v1/chat/completions", { method:"POST", signal:AbortSignal.timeout(8000),
+        headers:{ authorization:"Bearer " + env.GROQ_API_KEY, "content-type":"application/json" },
+        body:JSON.stringify({ model, messages, max_completion_tokens:600, temperature:0.1, ...(model.includes("gpt-oss") ? { reasoning_effort:"low" } : {}) }) });
+      const text = r.ok ? String((await r.json()).choices?.[0]?.message?.content || "").trim().slice(0, 800) : "";
+      await gate.recordProvider("groq", !!text).catch(() => {});
+      if (text) return { text, source:"Groq" };
+    } catch { await gate.recordProvider("groq", false).catch(() => {}); }
+  }
+  if (env.AI && await gate.reserveInference(category, NEURON_COST).catch(() => false)) {
+    try {
+      const text = String((await env.AI.run(WORKERS_AI_MODEL, { messages, max_tokens:150, temperature:0.1 }))?.response || "").trim().slice(0, 800);
+      await gate.recordProvider("workers-ai", !!text).catch(() => {});
+      if (text) return { text, source:"Workers AI" };
+    } catch { await gate.recordProvider("workers-ai", false).catch(() => {}); }
+  }
+  return { text:fallback, source:"recorded signals" };
+}
+
+/* Phase 4: investigate campaigns, not single addresses. */
+function assessCampaign(c, stages, relevant = [], now = Date.now()) {
+  const types = [...new Set(stages.map(s => s.type))], hosts = [...new Set(stages.map(s => s.host))];
+  const sum = (k) => stages.reduce((n,s) => n + s[k], 0);
+  const exploit = types.some(t => t === "possible exploit" || t === "traversal attempt");
+  const objective = types.includes("secret-file probe") ? "credential or secret theft" : types.includes("login probing") ? "account access" : exploit || types.includes("software probing") ? "finding exploitable software" : "reconnaissance";
+  const origin = sum("origin_contacted"), active = now - c.last_seen < IT_DAY;
+  const risk = itClamp((active ? 10 : 0) + 8 * types.length + 6 * (hosts.length - 1) + Math.min(20, 5 * (c.episodes - 1)) +
+    Math.min(20, 3 * Math.log2(1 + c.requests)) + Math.min(10, 2 * (c.sources - 1)) + (exploit ? 10 : 0) + (origin ? 25 : 0) + (relevant.length ? 20 : 0));
+  return { objective, risk, confidence:campaignConfidence({ ...c, techniques:types.length }, now),
+    facts:{ techniques:types, hosts:hosts.length, requests:c.requests, sources:c.sources, episodes:c.episodes, blocked:sum("blocked"), challenged:sum("challenged"), originContacted:origin, relevantTechnologies:relevant },
+    // Changes only when something meaningful changes, so quiet repeats are not reinvestigated.
+    signature:[types.sort().join(","), hosts.length, Math.floor(Math.log2(1 + c.requests)), Math.floor(Math.log2(1 + c.sources)), origin > 0, relevant.join(",")].join("|") };
+}
+async function huntThreats(env, settings, now) {
+  const campaigns = await itAll(env, `SELECT c.*, (SELECT COUNT(*) FROM tm_indicators i WHERE i.campaign_id=c.id AND i.kind='ip') AS sources
+    FROM tm_campaigns c WHERE c.last_seen > ? AND c.requests >= 5 ORDER BY c.requests DESC, c.last_seen DESC LIMIT 50`, now - IT_DAY);
+  if (!campaigns.length) return [];
+  const ids = JSON.stringify(campaigns.map(c => c.id));
+  const [stages, paths, previous] = await Promise.all([
+    itAll(env, "SELECT * FROM tm_stages WHERE campaign_id IN (SELECT value FROM json_each(?))", ids),
+    itAll(env, "SELECT campaign_id,value FROM tm_indicators WHERE kind='path' AND campaign_id IN (SELECT value FROM json_each(?))", ids),
+    itAll(env, "SELECT campaign_id,signature,summary,source,alerted FROM it_investigations WHERE campaign_id IN (SELECT value FROM json_each(?))", ids)]);
+  const before = new Map(previous.map(p => [p.campaign_id, p])), out = [];
+  const [model] = await itAll(env, "SELECT version,weights FROM it_models WHERE status='active' LIMIT 1"), weights = model ? itParse(model.weights, null) : null;
+  let calls = 0;
+  const assessed = campaigns.map(c => ({ c, a:assessCampaign(c, stages.filter(s => s.campaign_id === c.id), relevantTechnologies(paths.filter(p => p.campaign_id === c.id).map(p => p.value), settings.technologies), now) }))
+    .sort((x,y) => y.a.risk - x.a.risk);
+  for (const { c, a } of assessed) {
+    // Advisory only: shown to the operator, never used to enforce.
+    if (weights) a.facts.model = { version:model.version, malicious:Math.round(100 * predict(weights, campaignFeatures(c, stages.filter(s => s.campaign_id === c.id)))) };
+    const old = before.get(c.id), changed = !old || old.signature !== a.signature;
+    const many = (n, one, other) => n + " " + (n === 1 ? one : other);
+    const fallback = `${many(c.requests, "suspicious request", "suspicious requests")} from ${many(c.sources, "address", "addresses")} on ${many(a.facts.hosts, "site", "sites")}. ${a.facts.originContacted ? many(a.facts.originContacted, "request", "requests") + " got through to your site." : "None got through to your site."}`;
+    let summary = old && !changed ? { text:old.summary, source:old.source } : { text:fallback, source:"recorded signals" };
+    const wantsAI = changed && settings.aiEnabled && a.risk >= 40, deferred = wantsAI && calls >= 5;
+    if (wantsAI && !deferred) { calls++; summary = await investigateWithAI(env, a.risk >= 70 ? "critical" : "emerging", { objective:a.objective, ...a.facts, model:undefined }, fallback); }
+    let alerted = Number(old?.alerted) || 0;
+    if (settings.alerts && a.risk >= 70 && now - alerted > IT_DAY && env.RATE) {
+      const gate = env.RATE.get(env.RATE.idFromName("alerts:global"));
+      if (await gate.reserveIncident("campaign-intelligence", now).catch(() => false)) {
+        if (await sendSendblue(env, "Gateway campaign, risk " + a.risk + "/100: " + fallback).then(() => true, () => false)) alerted = now;
+      }
+    }
+    out.push({ id:c.id, signature:deferred ? "" : a.signature, updated:now, objective:a.objective, risk:a.risk, confidence:a.confidence, summary:summary.text, source:summary.source, facts:JSON.stringify(a.facts), alerted });
+  }
+  await env.DB.batch([
+    env.DB.prepare(`INSERT OR REPLACE INTO it_investigations (campaign_id,signature,updated,objective,risk,confidence,summary,source,facts,alerted)
+      SELECT value->>'id',value->>'signature',value->>'updated',value->>'objective',value->>'risk',value->>'confidence',value->>'summary',value->>'source',value->>'facts',value->>'alerted' FROM json_each(?)`).bind(JSON.stringify(out)),
+    env.DB.prepare("DELETE FROM it_investigations WHERE campaign_id NOT IN (SELECT id FROM tm_campaigns)"),
+  ]);
+  return out;
+}
+
+/* Phase 5: temporary, narrow, validated, reversible. Policies can only tighten a decision. */
+const IT_TTL = Object.freeze({ "rate-limit":IT_HOUR, block:6 * IT_HOUR });
+const IT_RATE_LIMIT = 10;
+function matchAdaptivePolicy(policies, { ip, host, path }, now = Date.now()) {
+  return (policies || []).find(p => p.host === host && p.expires > now && (p.kind === "ip" ? p.value === ip : p.kind === "path" && p.value === path.toLowerCase())) || null;
+}
+const policyPathAllowed = (path) => path.length > 3 && path !== "/" && !path.startsWith("/__gw") && !path.startsWith("/.well-known/") && !/^\/(robots\.txt|favicon\.ico|sitemap\.xml|index\.html)$/.test(path);
+// Legitimate evidence: solved challenges, passes, or clean requests the origin answered normally.
+async function replayPolicy(env, p, since) {
+  const target = p.kind === "ip" ? "ip = ?" : "LOWER(SUBSTR(path, INSTR(path,' ')+1)) = ?";
+  const [row] = await itAll(env, `WITH hit AS (SELECT ip,weight FROM events WHERE ts > ? AND host = ? AND ${target})
+    SELECT (SELECT COALESCE(SUM(weight),0) FROM hit) AS matched,
+      (SELECT COUNT(*) FROM events e WHERE e.ts > ? AND e.ip IN (SELECT ip FROM hit) AND (e.action IN ('verified','pass') OR (COALESCE(e.suspicious,0)=0 AND e.origin_contacted=1 AND e.status < 400))) AS legit`,
+    since, p.host, p.value, since);
+  return { matched:Number(row?.matched) || 0, legit:Number(row?.legit) || 0 };
+}
+async function proposePolicies(env, investigations, now) {
+  const candidates = investigations.filter(i => i.risk >= 50 && i.confidence >= 40).slice(0, 5);
+  let replays = 0; // Each replay scans the event log, so one run does a bounded amount.
+  for (const inv of candidates) {
+    const evidence = await itAll(env, "SELECT kind,value,hits FROM tm_indicators WHERE campaign_id=? AND kind IN ('ip','path') AND expires_at > ? ORDER BY hits DESC LIMIT 20", inv.id, now);
+    const hosts = (await itAll(env, "SELECT DISTINCT host FROM tm_stages WHERE campaign_id=?", inv.id)).map(r => r.host).slice(0, 4);
+    const exploit = /possible exploit|traversal attempt/.test(inv.facts);
+    for (const host of hosts) for (const e of evidence.slice(0, 8)) {
+      if (e.hits < 5 || replays >= 20) continue;
+      if (e.kind === "ip") {
+        if (!isPublicLookupIp(e.value) || await env.INTEL.get("owner:" + e.value) || (await getOverride(env, e.value))?.action === "allow") continue;
+      } else if (!policyPathAllowed(e.value) || (await itAll(env, "SELECT 1 FROM it_endpoints WHERE host=? AND LOWER(path)=? LIMIT 1", host, e.value)).length) continue;
+      const id = "pol-" + await sha256Short(host + "|" + e.kind + "|" + e.value);
+      if ((await itAll(env, "SELECT 1 FROM it_policies WHERE id=? AND (state IN ('shadow','active') OR changed > ?)", id, now - IT_DAY)).length) continue;
+      // Blocking needs stronger evidence than slowing down.
+      const action = exploit && inv.confidence >= 60 && e.hits >= 10 ? "block" : "rate-limit";
+      replays++;
+      const result = await replayPolicy(env, { host, kind:e.kind, value:e.value }, now - 7 * IT_DAY);
+      if (!result.matched) continue;
+      const passed = result.legit === 0 && result.matched >= 5;
+      await env.DB.prepare("INSERT OR REPLACE INTO it_policies (id,campaign_id,host,kind,value,action,state,created,changed,checked,expires,matched,legit,shadow_hits,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)")
+        .bind(id, inv.id, host, e.kind, e.value, action, passed ? "shadow" : "rejected", now, now, now, passed ? now + IT_DAY : 0, result.matched, result.legit,
+          passed ? "historical replay found no legitimate traffic" : result.legit ? "replay matched sources with legitimate traffic" : "too little history").run();
+    }
+  }
+}
+async function setPolicyState(env, id, state, reason, expires, now = Date.now()) {
+  await env.DB.prepare("UPDATE it_policies SET state=?, reason=?, expires=?, changed=? WHERE id=?").bind(state, reason, expires, now, id).run();
+}
+// The request path reads only this list. Empty unless enforcement is on.
+async function publishPolicies(env, settings, now = Date.now()) {
+  const live = settings.adaptiveMode === "enforce" && !settings.killSwitch
+    ? await itAll(env, "SELECT id,host,kind,value,action,expires FROM it_policies WHERE state='active' AND expires > ? ORDER BY changed DESC LIMIT 50", now) : [];
+  const next = JSON.stringify(live), current = await env.INTEL.get(IT_POLICY_KEY);
+  if (next !== (current ?? "[]")) await env.INTEL.put(IT_POLICY_KEY, next);
+  adaptiveCache = { at:0, v:[] };
+  return live;
+}
+async function managePolicies(env, settings, now) {
+  await env.DB.prepare("UPDATE it_policies SET state='expired', changed=?, reason='time limit reached' WHERE state IN ('shadow','active') AND expires <= ?").bind(now, now).run();
+  for (const p of await itAll(env, "SELECT * FROM it_policies WHERE state IN ('shadow','active') LIMIT 60")) {
+    const fresh = await replayPolicy(env, p, p.checked);
+    const history = await replayPolicy(env, p, now - IT_DAY);
+    if (history.legit) { await setPolicyState(env, p.id, p.state === "active" ? "rolled_back" : "rejected", "legitimate traffic matched", 0, now); continue; }
+    await env.DB.prepare("UPDATE it_policies SET shadow_hits=shadow_hits+?, checked=? WHERE id=?").bind(fresh.matched, now, p.id).run();
+    if (p.state === "shadow" && settings.adaptiveMode === "enforce" && settings.autoActivate && !settings.killSwitch && now - p.created >= IT_HOUR && p.shadow_hits + fresh.matched >= 3)
+      await setPolicyState(env, p.id, "active", "passed replay and shadow testing", now + IT_TTL[p.action], now);
+  }
+  await env.DB.prepare("DELETE FROM it_policies WHERE state NOT IN ('shadow','active') AND changed < ?").bind(now - 30 * IT_DAY).run();
+  await publishPolicies(env, settings, now);
+}
+let adaptiveCache = { at:0, v:[] };
+async function activePolicies(env) {
+  const now = Date.now();
+  if (now - adaptiveCache.at < 30000) return adaptiveCache.v;
+  const v = await env.INTEL.get(IT_POLICY_KEY, "json").catch(() => null);
+  adaptiveCache = { at:now, v:Array.isArray(v) ? v : [] };
+  return adaptiveCache.v;
+}
+
+/* Phase 7: a small logistic model trained only on operator-reviewed labels. Advisory; never enforces. */
+const IT_MIN_LABELS = 20;
+function campaignFeatures(c, stages) {
+  const sum = (k) => stages.reduce((n,s) => n + (s[k] || 0), 0), requests = Math.max(1, c.requests);
+  const exploit = stages.filter(s => s.type === "possible exploit" || s.type === "traversal attempt").reduce((n,s) => n + s.requests, 0);
+  return [Math.log2(1 + c.requests) / 10, Math.log2(1 + (c.sources || 0)) / 6, new Set(stages.map(s => s.type)).size / 6, new Set(stages.map(s => s.host)).size / 4,
+    Math.min(1, c.episodes / 10), exploit / requests, Math.min(1, sum("origin_contacted") / requests), Math.min(1, sum("blocked") / requests)];
+}
+function predict(weights, x) { return 1 / (1 + Math.exp(-(weights[0] + x.reduce((n,v,i) => n + v * weights[i + 1], 0)))); }
+function evaluateModel(weights, samples) {
+  let tp = 0, fp = 0, tn = 0, fn = 0;
+  for (const s of samples) { const hit = predict(weights, s.x) >= 0.5; if (s.y) hit ? tp++ : fn++; else hit ? fp++ : tn++; }
+  return { samples:samples.length, accuracy:samples.length ? (tp + tn) / samples.length : 0, falsePositives:fp, falseNegatives:fn, precision:tp + fp ? tp / (tp + fp) : 0, recall:tp + fn ? tp / (tp + fn) : 0 };
+}
+function trainModel(samples) {
+  const byClass = [samples.filter(s => !s.y), samples.filter(s => s.y)];
+  if (byClass.some(c => c.length < IT_MIN_LABELS)) return null;
+  // Every fourth sample of each class is held out and never trained on.
+  const train = byClass.flatMap(c => c.filter((_,i) => i % 4)), holdout = byClass.flatMap(c => c.filter((_,i) => !(i % 4)));
+  const weights = new Array(train[0].x.length + 1).fill(0);
+  for (let epoch = 0; epoch < 400; epoch++) for (const s of train) {
+    const error = predict(weights, s.x) - s.y;
+    weights[0] -= 0.1 * error;
+    for (let i = 0; i < s.x.length; i++) weights[i + 1] -= 0.1 * (error * s.x[i] + 0.001 * weights[i + 1]);
+  }
+  return { weights, holdout, metrics:evaluateModel(weights, holdout) };
+}
+const labelSample = (l) => ({ x:itParse(l.features, []), y:l.verdict === "malicious" ? 1 : 0, created:l.created });
+async function learnFromLabels(env, now) {
+  const labels = await itAll(env, "SELECT verdict,features,created FROM it_labels ORDER BY created, campaign_id LIMIT 2000");
+  const trainedAt = Number((await itAll(env, "SELECT value FROM it_state WHERE key='trained'"))[0]?.value) || 0;
+  if (!labels.length || Math.max(...labels.map(l => l.created)) <= trainedAt) return;
+  const result = trainModel(labels.map(labelSample));
+  if (!result) return;
+  const [current] = await itAll(env, "SELECT weights FROM it_models WHERE status='active' LIMIT 1");
+  const better = result.metrics.accuracy >= 0.8 && (!current || result.metrics.accuracy >= evaluateModel(itParse(current.weights, []), result.holdout).accuracy);
+  const writes = better ? [env.DB.prepare("UPDATE it_models SET status='retired' WHERE status='active'")] : [];
+  writes.push(env.DB.prepare("INSERT INTO it_models (created,weights,metrics,status) VALUES (?,?,?,?)").bind(now, JSON.stringify(result.weights), JSON.stringify(result.metrics), better ? "active" : "rejected"),
+    env.DB.prepare("INSERT OR REPLACE INTO it_state (key,value) VALUES ('trained',?)").bind(String(now)));
+  await env.DB.batch(writes);
+}
+async function rollbackModel(env) {
+  const [previous] = await itAll(env, "SELECT version FROM it_models WHERE status='retired' ORDER BY version DESC LIMIT 1");
+  await env.DB.batch([env.DB.prepare("UPDATE it_models SET status='rolled_back' WHERE status='active'"),
+    ...(previous ? [env.DB.prepare("UPDATE it_models SET status='active' WHERE version=?").bind(previous.version)] : [])]);
+  return { restored:previous?.version ?? null };
+}
+async function labelCampaign(env, id, verdict, now = Date.now()) {
+  const [c] = await itAll(env, "SELECT c.*, (SELECT COUNT(*) FROM tm_indicators i WHERE i.campaign_id=c.id AND i.kind='ip') AS sources FROM tm_campaigns c WHERE id=?", id);
+  if (!c) return false;
+  const stages = await itAll(env, "SELECT * FROM tm_stages WHERE campaign_id=?", id);
+  const sum = (k) => stages.reduce((n,s) => n + s[k], 0);
+  await env.DB.prepare("INSERT OR REPLACE INTO it_labels (campaign_id,verdict,features,mitigated,reached_origin,created) VALUES (?,?,?,?,?,?)")
+    .bind(id, verdict, JSON.stringify(campaignFeatures(c, stages)), sum("blocked") + sum("challenged"), sum("origin_contacted"), now).run();
+  return true;
+}
+
+// Each step is isolated: one failure never stops the others or touches request handling.
+async function runIntelligence(env, now = Date.now()) {
+  if (!env.DB || !env.INTEL) return { failed:[] };
+  const settings = await readSettings(env), failed = [];
+  const step = async (name, fn) => { try { return await fn(); } catch (e) { failed.push(name); console.error("intelligence " + name + " failed", e && e.message); return null; } };
+  await step("baselines", () => rollupHours(env, now));
+  await step("patterns", () => updatePatternsAndEndpoints(env, now));
+  await step("vulnerabilities", () => updateVulnerabilities(env, settings, now));
+  const investigations = await step("hunting", () => huntThreats(env, settings, now)) || [];
+  if (settings.adaptiveMode !== "off" && !settings.killSwitch) await step("proposals", () => proposePolicies(env, investigations, now));
+  await step("policies", () => managePolicies(env, settings, now));
+  await step("learning", () => learnFromLabels(env, now));
+  await step("status", () => env.DB.prepare("INSERT OR REPLACE INTO it_state (key,value) VALUES ('run',?)").bind(JSON.stringify({ at:now, failed })).run());
+  return { failed };
+}
+
+async function readIntelligence(env, now = Date.now()) {
+  if (!env.DB || !env.INTEL) return { available:false, reason:"Intelligence storage unavailable." };
+  const settings = await readSettings(env);
+  const [investigations, findings, baselines, policies, vulns, endpoints, labels, models, state] = await Promise.all([
+    itAll(env, "SELECT i.campaign_id AS id,i.objective,i.risk,i.confidence,i.summary,i.source,i.updated,i.facts,c.first_seen,c.last_seen,l.verdict FROM it_investigations i JOIN tm_campaigns c ON c.id=i.campaign_id LEFT JOIN it_labels l ON l.campaign_id=i.campaign_id ORDER BY i.risk DESC,c.last_seen DESC LIMIT 20"),
+    itAll(env, "SELECT kind,host,first_seen,last_seen,detail FROM it_findings ORDER BY last_seen DESC LIMIT 20"),
+    itAll(env, "SELECT h.*, (SELECT COUNT(*) FROM it_hourly x WHERE x.host=h.host AND x.anomalous=0) AS clean_hours FROM it_hourly h WHERE h.hour=(SELECT MAX(hour) FROM it_hourly y WHERE y.host=h.host) ORDER BY h.host LIMIT 40"),
+    itAll(env, "SELECT id,host,kind,value,action,state,expires,matched,legit,shadow_hits,reason FROM it_policies ORDER BY changed DESC LIMIT 30"),
+    itAll(env, "SELECT cve,tech,name,added,ransomware,epss FROM it_vulns ORDER BY COALESCE(epss,0) DESC LIMIT 15"),
+    itAll(env, "SELECT host,COUNT(DISTINCT path) AS paths,SUM(hits) AS hits FROM it_endpoints GROUP BY host"),
+    itAll(env, "SELECT verdict,features,mitigated,reached_origin,created FROM it_labels LIMIT 2000"),
+    itAll(env, "SELECT version,created,metrics,status,weights FROM it_models ORDER BY version DESC LIMIT 5"),
+    itAll(env, "SELECT value FROM it_state WHERE key='run'")]);
+  const active = models.find(m => m.status === "active");
+  const newer = active ? labels.filter(l => l.created > active.created).map(labelSample) : [];
+  const live = newer.length >= 10 ? evaluateModel(itParse(active.weights, []), newer) : null;
+  const run = itParse(state[0]?.value, null);
+  const ai = env.RATE ? await env.RATE.get(env.RATE.idFromName("inference-budget")).inferenceStatus().catch(() => null) : null;
+  return { available:true, settings, run, stale:!run || now - run.at > 75 * 60000,
+    investigations:investigations.map(({ facts, ...i }) => ({ ...i, facts:itParse(facts, {}) })),
+    findings:findings.map(f => ({ ...f, detail:itParse(f.detail, {}) })),
+    baselines:baselines.map(b => ({ ...b, learning:b.clean_hours < 48 })), policies, vulnerabilities:vulns, endpoints,
+    accuracy:{ reviewed:labels.length, malicious:labels.filter(l => l.verdict === "malicious").length, legitimate:labels.filter(l => l.verdict === "legitimate").length,
+      falsePositives:labels.filter(l => l.verdict === "legitimate" && l.mitigated > 0).length, falseNegatives:labels.filter(l => l.verdict === "malicious" && l.reached_origin > 0).length,
+      neededPerClass:IT_MIN_LABELS, drift:live ? itParse(active.metrics, {}).accuracy - live.accuracy > 0.15 : null },
+    models:models.map(({ weights, metrics, ...m }) => ({ ...m, metrics:itParse(metrics, {}) })),
+    ai:{ budget:NEURON_BUDGET, usage:ai, groqConfigured:!!env.GROQ_API_KEY, workersAiConfigured:!!env.AI } };
+}
+
+// Operator actions. The dashboard has already checked identity and origin.
+async function intelligenceAction(env, body, now = Date.now()) {
+  const op = body?.op;
+  if (op === "settings") {
+    const next = normalizeSettings({ ...await readSettings(env), ...body.settings });
+    await env.INTEL.put(IT_SETTINGS_KEY, JSON.stringify(next));
+    await publishPolicies(env, next, now);
+    return { settings:next };
+  }
+  if (op === "policy" && typeof body.id === "string") {
+    const [p] = await itAll(env, "SELECT * FROM it_policies WHERE id=?", body.id.slice(0, 40));
+    if (!p) return null;
+    const settings = await readSettings(env);
+    if (body.decision === "activate") {
+      if (p.state !== "shadow") return { error:"Only a policy that passed replay and is in shadow can be activated." };
+      if (settings.adaptiveMode !== "enforce" || settings.killSwitch) return { error:"Turn enforcement on first." };
+      if ((await replayPolicy(env, p, now - 7 * IT_DAY)).legit) return { error:"Replay now matches legitimate traffic." };
+      await setPolicyState(env, p.id, "active", "activated by operator", now + IT_TTL[p.action], now);
+    } else if (body.decision === "stop") await setPolicyState(env, p.id, p.state === "active" ? "rolled_back" : "rejected", "stopped by operator", 0, now);
+    else return null;
+    await publishPolicies(env, settings, now);
+    return { ok:true };
+  }
+  if (op === "label" && typeof body.id === "string" && ["malicious","legitimate"].includes(body.verdict)) return await labelCampaign(env, body.id.slice(0, 50), body.verdict, now) ? { ok:true } : null;
+  if (op === "model-rollback") return rollbackModel(env);
+  if (op === "reset-baselines") { await env.DB.batch([env.DB.prepare("DELETE FROM it_hourly"), env.DB.prepare("DELETE FROM it_state WHERE key='hour'")]); return { ok:true }; }
+  return null;
+}
+
+// Built from the command center's own classes so it reads as part of that design.
+// Every recorded value is written with textContent: paths and names are attacker controlled.
+function intelligencePanel() {
+  const wrap = document.querySelector(".tg .wrap");
+  const root = document.createElement("div");
+  root.id = "gwIntel";
+  if (wrap) wrap.insertBefore(root, wrap.querySelector(":scope > details"));
+  else document.body.appendChild(root);
+  const el = (parent, tag, cls, text, css) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = String(text); if (css) n.style.cssText = css; parent.appendChild(n); return n; };
+  const when = (t) => t ? new Date(t).toLocaleString([], { month:"short", day:"numeric", hour:"numeric", minute:"2-digit" }) : "never";
+  const num = (n) => Number(n || 0).toLocaleString();
+  let note = "", armed = null, moreOpen = false;
+  const send = (body) => fetch("/api/intel", { method:"POST", credentials:"same-origin", headers:{ "content-type":"application/json" }, body:JSON.stringify(body) })
+    .then((r) => r.json().then((j) => { note = r.ok ? "Saved" : j.error || "Not saved"; }))
+    .catch(() => { note = "Not saved"; }).then(load);
+  // Risky actions take a second click, like the header's attack mode button.
+  const act = (node, body, again) => { node.onclick = () => {
+    if (!again || armed === node) { armed = null; node.disabled = true; send(body); return; }
+    const label = node.textContent; armed = node; node.textContent = again;
+    setTimeout(() => { if (armed === node) { armed = null; node.textContent = label; } }, 4000);
+  }; };
+  const button = (parent, text, body, again, cls) => { const b = el(parent, "button", "btn" + (cls ? " " + cls : ""), text); b.type = "button"; act(b, body, again); return b; };
+  const panel = (parent, title, sub) => { const p = el(parent, "div", "panel"), h = el(p, "div", "ph"), t = el(h, "div"); el(t, "div", "pt", title); if (sub) el(t, "div", "ps gw-keep", sub); return { p, h }; };
+  const empty = (parent, text) => el(parent, "div", "empty", text);
+  const pill = (parent, tone, text) => el(parent, "span", "pill " + tone, text);
+  const bar = (parent, label, value, share, color) => { const row = el(parent, "div"), top = el(row, "div", "row2"); el(top, "span", null, label); el(top, "span", null, value); el(el(row, "div", "bar6"), "div", null, null, "width:" + Math.max(0, Math.min(100, share)) + "%;background:" + color); };
+  const line = (parent, main, side, detail) => { const row = el(parent, "div", "lrn"); el(row, "span", null, main, "min-width:0;overflow-wrap:anywhere"); el(row, "b", null, side); if (detail) el(row, "div", "d", detail); return row; };
+  const actions = (parent) => el(parent, "div", null, null, "display:flex;gap:8px;flex-wrap:wrap");
+  const tone = (n) => n >= 70 ? "b" : n >= 40 ? "c" : "a";
+  const level = (n) => n >= 70 ? "high" : n >= 40 ? "medium" : n > 0 ? "low" : "none";
+  const goals = { "credential or secret theft":"Stealing passwords or secret files", "account access":"Breaking into accounts", "finding exploitable software":"Finding software with weak spots", "reconnaissance":"Looking around" };
+  const tried = { "secret-file probe":"looked for secret files", "login probing":"tried login pages", "software probing":"looked for known software", "traversal attempt":"tried to reach private files", "possible exploit":"sent a possible attack", "path scanning":"tried many addresses on the site", "trap interaction":"fell into a trap", "unusual method":"used an odd request type" };
+  const reasons = { "historical replay found no legitimate traffic":"passed testing", "replay matched sources with legitimate traffic":"would have hit normal visitors", "too little history":"not enough history to test", "legitimate traffic matched":"hit a normal visitor", "passed replay and shadow testing":"passed testing and practice", "activated by operator":"turned on by you", "stopped by operator":"removed by you", "time limit reached":"time ran out" };
+  const describe = (f) => { const d = f.detail;
+    if (f.kind === "distributed") return d.sources + " addresses all tried " + d.path;
+    if (f.kind === "low-and-slow") return d.ip + " made " + d.requests + " tries spread over " + d.activeHours + " hours";
+    if (f.kind === "escalating-sequence") return d.ip + ": " + (d.sequence || []).map((t) => tried[t] || t).join(", then ");
+    if (f.kind === "origin-success") return d.path + " answered normally. Worth checking.";
+    return (d.method || "") + " " + (d.path || ""); };
+
+  function draw(d) {
+    root.textContent = ""; armed = null;
+    if (!d.available) { empty(panel(root, "Automatic protection").p, d.reason || d.error || "Unavailable."); return; }
+    const s = d.settings, failed = d.run ? d.run.failed : [];
+
+    const top = panel(root, "Automatic protection", "Practice stops nothing. On can block attackers for a few hours.");
+    const state = actions(top.h);
+    if (note) { pill(state, "c", note).setAttribute("role", "status"); note = ""; }
+    pill(state, d.stale || failed.length ? "c" : "a", !d.run ? "Not run yet" : failed.length ? "Some checks failed: " + failed.join(", ") : (d.stale ? "Out of date · last checked " : "Checked ") + when(d.run.at));
+    if (s.killSwitch) pill(state, "b", "Emergency stop is on");
+    const bars = actions(top.p);
+    const seg = el(bars, "div", "seg"); seg.setAttribute("role", "group"); seg.setAttribute("aria-label", "Protection mode");
+    for (const [mode, label] of [["off","Off"],["shadow","Practice"],["enforce","On"]]) {
+      const b = el(seg, "span", s.adaptiveMode === mode ? "on" : "", label);
+      b.setAttribute("role", "button"); b.tabIndex = 0; b.setAttribute("aria-pressed", String(s.adaptiveMode === mode));
+      if (s.adaptiveMode !== mode) act(b, { op:"settings", settings:{ adaptiveMode:mode } }, mode === "enforce" ? "Click again to turn on" : null);
+      b.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); b.click(); } };
+    }
+    const toggle = (key, label, again) => button(bars, label + ": " + (s[key] ? "on" : "off"), { op:"settings", settings:{ [key]:!s[key] } }, s[key] ? null : again);
+    toggle("autoActivate", "Act without asking me", "Click again to allow");
+    toggle("aiEnabled", "AI explanations");
+    toggle("alerts", "Text me about big attacks");
+    button(bars, s.killSwitch ? "Turn protection back on" : "Emergency stop", { op:"settings", settings:{ killSwitch:!s.killSwitch } }, null, s.killSwitch ? "" : "pri").style.marginLeft = "auto";
+
+    const g2 = el(root, "div", "g2", null, "margin-top:16px");
+    const camps = panel(g2, "Attack groups");
+    if (!d.investigations.length) empty(camps.p, "No attack groups right now.");
+    else {
+      const table = el(el(camps.p, "div", null, null, "overflow-x:auto"), "table", "t", null, "min-width:620px");
+      const head = el(table, "tr");
+      for (const title of ["Risk","Goal","Last seen","Attack?"]) el(head, "th", null, title);
+      for (const c of d.investigations) {
+        const row = el(table, "tr");
+        const risk = el(row, "td"); pill(risk, tone(c.risk), c.risk >= 70 ? "High" : c.risk >= 40 ? "Medium" : "Low").title = "Rated " + c.risk + " out of 100"; el(risk, "div", "ps", c.confidence >= 60 ? "Fairly sure" : "Not sure yet").title = c.confidence + " out of 100";
+        const what = el(row, "td", null, null, "overflow-wrap:anywhere"); el(what, "div", null, goals[c.objective] || c.objective, "font-weight:600"); el(what, "div", "ps", c.summary);
+        el(what, "div", "ps", (c.facts.techniques || []).map((t) => tried[t] || t).join(", ") + (c.source === "recorded signals" ? "" : " · explained by AI") + (c.facts.model ? " · learned model: " + c.facts.model.malicious + "% likely an attack" : ""), "color:var(--dim)");
+        el(row, "td", "ps", when(c.last_seen));
+        const review = el(row, "td");
+        if (c.verdict) pill(review, c.verdict === "malicious" ? "b" : "a", c.verdict === "malicious" ? "Yes, an attack" : "No, normal");
+        else { const a = actions(review); a.style.flexWrap = "nowrap"; button(a, "Yes", { op:"label", id:c.id, verdict:"malicious" }); button(a, "No", { op:"label", id:c.id, verdict:"legitimate" }); }
+      }
+    }
+    const defs = panel(g2, "Temporary blocks");
+    if (!d.policies.length) empty(defs.p, "Nothing suggested.");
+    const list = el(defs.p, "div", null, null, "max-height:430px;overflow:auto");
+    const states = { active:["b","On now"], shadow:["c","Practicing"], rejected:["a","Not used"], expired:["a","Ended"], rolled_back:["a","Undone"] };
+    for (const p of d.policies) {
+      const row = el(list, "div", "lrn"), what = el(row, "span", null, (p.action === "block" ? "Block " : "Slow down ") + (p.kind === "ip" ? "address " : "visits to "), "min-width:0;overflow-wrap:anywhere");
+      el(what, "span", "ip", p.value); pill(row, (states[p.state] || ["a"])[0], (states[p.state] || [0, p.state])[1]);
+      el(row, "div", "d", p.host + " · " + (reasons[p.reason] || p.reason) + " · " + num(p.matched) + " past hits, " + num(p.legit) + " normal" + (p.expires ? " · ends " + when(p.expires) : ""));
+      if (p.state === "shadow" || p.state === "active") {
+        const a = actions(row); a.style.cssText += ";grid-column:1/-1;margin-top:6px";
+        if (p.state === "shadow") button(a, "Turn on", { op:"policy", id:p.id, decision:"activate" }, "Click again: affects real visitors");
+        button(a, "Remove", { op:"policy", id:p.id, decision:"stop" });
+      }
+    }
+
+    const g3 = el(root, "div", "g3", null, "margin-top:16px");
+    const normal = panel(g3, "Last hour");
+    const sites = el(normal.p, "div", null, null, "display:grid;gap:12px");
+    if (!d.baselines.length) empty(sites, "Not enough data yet.");
+    for (const b of d.baselines) {
+      const box = el(sites, "div"), title = el(box, "div", "row2"); el(title, "span", null, b.host, "font-weight:600"); el(title, "span", null, num(b.requests) + " requests" + (b.anomalous ? " · unusually busy" : ""));
+      const pair = el(box, "div", null, null, "display:grid;grid-template-columns:1fr 1fr;gap:10px");
+      bar(pair, "Odd traffic", b.learning ? "still learning" : level(b.behavior_score), b.learning ? 0 : b.behavior_score, "var(--amb)");
+      bar(pair, "Hacking tries", level(b.exploit_score), b.exploit_score, "var(--red)");
+    }
+    const patterns = panel(d.findings.length ? g3 : el(root, "div"), "Hidden patterns");
+    const names = { distributed:"Many addresses working together", "low-and-slow":"Trying slowly to stay hidden", "escalating-sequence":"Looked around, then attacked", "origin-success":"A suspicious request got through", "unexpected-method":"Used a page in an odd way" };
+    if (!d.findings.length) patterns.p.parentNode.remove();
+    const found = el(patterns.p, "div", null, null, "max-height:320px;overflow:auto");
+    for (const f of d.findings) {
+      const row = el(found, "div", "lrn"); el(row, "span", null, names[f.kind] || f.kind); el(row, "span", "ps", f.host);
+      el(row, "div", "d", describe(f), "overflow-wrap:anywhere");
+    }
+    const vulns = panel(g3, "Software flaws");
+    const form = actions(vulns.p);
+    const tech = el(form, "input", "btn", null, "flex:1;min-width:0;cursor:text");
+    tech.value = s.technologies.join(", "); tech.placeholder = "Your software, e.g. wordpress"; tech.setAttribute("aria-label", "Software your sites use");
+    const save = el(form, "button", "btn", "Save"); save.type = "button"; save.onclick = () => send({ op:"settings", settings:{ technologies:tech.value.split(",") } });
+    if (!d.vulnerabilities.length) empty(vulns.p, s.technologies.length ? "Nothing found." : "Add your software to check it.");
+    const cves = el(vulns.p, "div", null, null, "max-height:270px;overflow:auto");
+    for (const v of d.vulnerabilities) line(cves, v.cve, v.epss != null ? (100 * v.epss).toFixed(0) + "% risk" : "–", v.tech + " · " + v.name + (v.ransomware ? " · used by ransomware" : ""));
+
+    const more = el(root, "details", null, null, "margin-top:12px");
+    more.open = moreOpen; more.ontoggle = () => { moreOpen = more.open; };
+    el(more, "summary", "ps", "More", "cursor:pointer");
+    const last = el(more, "div", "g3", null, "margin-top:12px");
+    const a = d.accuracy, accuracy = panel(last, "Accuracy");
+    line(accuracy.p, "Stopped by mistake", num(a.falsePositives));
+    line(accuracy.p, "Attacks missed", num(a.falseNegatives));
+    const model = d.models.find((m) => m.status === "active");
+    line(accuracy.p, "Answers given", num(a.reviewed), model ? Math.round(100 * model.metrics.accuracy) + "% right in testing" + (a.drift ? ", now slipping" : "") : "Learns after " + a.neededPerClass + " yes and " + a.neededPerClass + " no");
+    if (model) button(actions(accuracy.p), "Undo last learning", { op:"model-rollback" }, "Click again to undo");
+    const u = d.ai.usage, ai = panel(last, "AI used today");
+    const budget = el(ai.p, "div", null, null, "display:grid;gap:12px");
+    if (!u) empty(budget, "Usage unavailable.");
+    else for (const [key, label] of [["critical","Serious attacks"],["emerging","New activity"],["dashboard","Dashboard explanations"],["reserve","Saved for emergencies"]])
+      bar(budget, label, num(u.used[key]) + " / " + num(d.ai.budget[key]), 100 * u.used[key] / d.ai.budget[key], "var(--cy)");
+    const providers = actions(ai.p); providers.style.marginTop = "14px";
+    for (const [name, label, set] of [["groq","Groq",d.ai.groqConfigured],["workers-ai","Workers AI",d.ai.workersAiConfigured]]) {
+      const health = u && u.providers[name];
+      pill(providers, !set ? "c" : health && health.lastOk === false ? "b" : "a", label + (!set ? " not set up" : health && health.lastOk === false ? " failing" : " ready"));
+    }
+    const seen = panel(last, "Pages found");
+    if (!d.endpoints.length) empty(seen.p, "Nothing learned yet.");
+    for (const e of d.endpoints) line(seen.p, e.host, num(e.paths));
+    button(actions(seen.p), "Relearn what is normal", { op:"reset-baselines" }, "Click again to start over").style.marginTop = "12px";
+  }
+  function load() { return fetch("/api/intel", { credentials:"same-origin" }).then((r) => r.json()).then(draw).catch(() => draw({ available:false, reason:"Intelligence unavailable." })); }
+  load();
+}
+// The detailed view has no command center styles, so it gets the same look from this fallback.
+const INTELLIGENCE_STYLE = "<style>body:not(:has(.tg)) #gwIntel{--p:#0b0f14;--p2:#10151c;--ln:rgba(255,255,255,.07);--tx:#e9edf2;--mu:#8a95a4;--dim:#5d6775;--red:#f0525a;--amb:#e9b35c;--grn:#4fcb91;--cy:#5fc4e6;margin:16px;color:var(--tx);font:13px system-ui}body:not(:has(.tg)) #gwIntel .panel{background:var(--p);border:1px solid var(--ln);border-radius:14px;padding:18px 20px;margin-bottom:16px}body:not(:has(.tg)) #gwIntel .ps{color:var(--mu)}</style>";
+// The bundler may wrap named functions in __name(), which the browser does not have.
+const INTELLIGENCE_PANEL = INTELLIGENCE_STYLE + "<script>var __name=window.__name||function(f){return f};(" + intelligencePanel + ")()</script>";
+
+// A gateway arch with one request held in the opening. Used for the header mark and the tab icon.
+const GATE_LOGO = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' width='30' height='30' aria-hidden='true'><rect width='32' height='32' rx='7' fill='#e5484d'/><path d='M8 26V15a8 8 0 0 1 16 0v11' fill='none' stroke='#fff' stroke-width='3.5'/><circle cx='16' cy='20.5' r='3.2' fill='#fff'/></svg>";
+// Condenses the command center into three tabs. It runs after every panel has been added and only
+// moves existing elements, so the pinned dashboard fragments stay byte-for-byte verified.
+function commandCenterLayout(logo) {
+  const wrap = document.querySelector(".tg .wrap"), header = document.querySelector(".tg .hdr");
+  if (!wrap || !header) return;
+  const mark = header.querySelector(".logo");
+  if (mark) mark.innerHTML = logo;
+  const icon = document.createElement("link"); icon.rel = "icon"; icon.href = "data:image/svg+xml," + encodeURIComponent(logo); document.head.append(icon);
+  const panelOf = (id) => document.getElementById(id)?.closest(".panel");
+  const nodes = { kpis:document.getElementById("kpis"), hero:wrap.querySelector(":scope > .hero"), traffic:document.getElementById("traffic")?.closest(".g2"),
+    signals:panelOf("signals"), nets:panelOf("nets"), hosts:panelOf("hosts"), attackers:panelOf("off"), analyst:wrap.querySelector(":scope > .ga"),
+    intel:document.getElementById("gwIntel"), feeds:panelOf("feeds"), learn:panelOf("learn"), score:panelOf("score"), diagnostics:wrap.querySelector(":scope > details") };
+  const rows = [...wrap.querySelectorAll(":scope > .g3")];
+  const row = (...names) => { const r = document.createElement("div"); r.className = "g3"; r.append(...names.map((n) => nodes[n]).filter(Boolean)); return r; };
+  const tabs = [
+    ["overview", "Overview", [nodes.kpis, nodes.hero, nodes.traffic]],
+    ["attacks", "Attackers", [nodes.attackers, row("signals","nets","hosts"), nodes.analyst]],
+    ["protection", "Protection", [nodes.intel, row("feeds","learn","score"), nodes.diagnostics]]];
+  const bar = document.createElement("nav");
+  bar.className = "seg"; bar.id = "gwTabs"; bar.setAttribute("aria-label", "Dashboard sections");
+  const panes = tabs.map(([id, label, children]) => {
+    const pane = document.createElement("div"); pane.className = "gw-pane"; pane.id = "gw-" + id;
+    pane.append(...children.filter(Boolean)); wrap.append(pane);
+    const tab = document.createElement("span"); tab.textContent = label; tab.tabIndex = 0; tab.setAttribute("role", "button"); tab.dataset.tab = id;
+    tab.onclick = () => { history.replaceState(null, "", "#" + id); show(id); };
+    tab.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); tab.click(); } };
+    bar.append(tab);
+    return pane;
+  });
+  for (const r of rows) if (!r.children.length) r.remove();
+  header.insertBefore(bar, header.children[2] || null);
+  // Hidden panes keep their width, so the charts inside still draw at the right size.
+  function show(id) {
+    if (!tabs.some((t) => t[0] === id)) id = "overview";
+    for (const pane of panes) { const off = pane.id !== "gw-" + id; pane.classList.toggle("off", off); pane.inert = off; }
+    for (const tab of bar.children) { const on = tab.dataset.tab === id; tab.className = on ? "on" : ""; tab.setAttribute("aria-pressed", String(on)); }
+    window.dispatchEvent(new Event("resize"));
+  }
+  // Outcomes that did not happen are left out of the decision summary, which redraws on its own.
+  const legend = document.getElementById("ringl");
+  if (legend) {
+    const tidy = () => { for (const item of legend.children) item.classList.toggle("gw-zero", item.firstElementChild?.lastElementChild?.textContent.trim() === "0"); };
+    new MutationObserver(tidy).observe(legend, { childList:true, subtree:true }); tidy();
+  }
+  // Everyday words for the technical labels the pinned dashboard draws. Only fixed phrases are swapped.
+  const words = [[/Worker requests/g,"Requests checked"], [/Incident store fallback · not all traffic/g,"Partial records"], [/of observed gateway requests/g,"of requests checked"],
+    [/Allowed decision/g,"Let through"], [/Historical allowed · no detailed r.*/g,"Let through · no reason saved"], [/(\d[\d,]*) earlier allowed(: | · )origin unknown/g,"$1 older records let through"],
+    [/Earlier allowed · origin unknown|Earlier allowed/g,"Let through (older)"], [/Challenged/g,"Asked to verify"], [/Decoy served|Decoy/g,"Shown a fake page"], [/Rate limited/g,"Slowed down"], [/Rejected/g,"Refused"],
+    [/Threat: probe path|THREAT: probe path/g,"Looked for hidden files"], [/Worker estimates per hour/g,"Estimated requests per hour"], [/partial incident-store records/g,"partial records"],
+    [/Risk scores and early stops/g,"How risky visitors looked"], [/Grey = not scored; score bands are not enforcement decisions/g,"0 is safe, 100 is dangerous. Grey was not rated."],
+    [/Exact recorded signals grouped by actual action/g,"The most common reasons"], [/· signal matches/g,"times"], [/One request can match multiple signals\./g,"One request can have several reasons."],
+    [/^Threat lists$/g,"Lists of known bad addresses"], [/^Network owner$/g,"Internet company"],
+    [/or challenged/g,"or asked to verify"], [/edge data unavailable/g,"no data from Cloudflare"], [/Threat lists online/g,"Bad-address lists working"], [/^Gateway diagnostics$/g,"Technical details"],
+    [/^Attack analyst$/g,"Attack explainer"], [/Observed patterns and outcomes across your sites/g,"What kinds of attacks happened, and what became of them"], [/^Observe only$/g,"Only explains"],
+    [/^Incident patterns$/g,"Kinds of attack"], [/Worker observations only/g,"From this gateway's records"], [/Incident evidence unavailable/g,"No attack details available"], [/How this analyst works\s*↗?/g,"How this works"], [/\s*↗/g,""],
+    [/^Where attacks are coming from$/,"Attack sources"], [/^Traffic over time$/,"Traffic"], [/^What we decided$/,"Decisions"], [/^Most active attackers$/,"Top attackers"],
+    [/^Why requests were blocked or asked to verify$/,"Reasons"], [/^Networks sending attacks$/,"Networks"], [/^Which of your sites$/,"Sites"], [/^What the system has learned$/,"Learned"],
+    [/^How risky visitors looked$/,"Risk scores"], [/^Lists of known bad addresses$/,"Bad-address lists"], [/^Refresh threat lists$/,"Refresh lists"], [/^Run a test attack$/,"Test attack"],
+    [/^Detailed view$/,"Details"], [/(websites?) · last .*$/,"$1"], [/Estimated requests per hour · last (24 hours|7 days) · /,""], [/^partial records/,"Partial records"], [/current period incomplete/,"latest bar still filling"]];
+  const plain = (node) => {
+    if (node.nodeType === 3) {
+      let text = node.nodeValue;
+      if (/^\s*(?:[A-Z]{3,7} )?\//.test(text)) return; // Recorded paths are shown exactly.
+      for (const [from, to] of words) text = text.replace(from, to);
+      if (text !== node.nodeValue) node.nodeValue = text;
+    } else if (node.nodeType === 1 && !/^(SCRIPT|STYLE|TEXTAREA)$/.test(node.nodeName) && node.id !== "gwIntel") node.childNodes.forEach(plain);
+  };
+  const page = wrap.closest(".tg");
+  plain(page);
+  new MutationObserver((changes) => { for (const c of changes) c.type === "characterData" ? plain(c.target) : c.addedNodes.forEach(plain); }).observe(page, { childList:true, subtree:true, characterData:true });
+  window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+  show(location.hash.slice(1));
+}
+const PLAIN_STYLE = ".tg .logo{background:none;box-shadow:none;width:30px;height:30px}.tg .hdr{background:var(--bg)}.tg .live{animation:none}.tg .dot{box-shadow:none!important}.tg .bar6>div{box-shadow:none!important}" +
+  ".tg rect[filter='url(#glow)']{display:none}.tg #off div[style*='linear-gradient']{background:var(--red)!important}.tg .ga-live:before{box-shadow:none}.tg .ga-report{background:var(--p2);box-shadow:none;border-color:var(--ln)}" +
+  ".tg .ga-kicker,.tg .ga-report-top,.tg .ga-report-label{text-transform:none;letter-spacing:0}.tg .maphead .ps,.tg .ph .ps:not(#tsub):not(#fsub):not(.gw-keep),.tg .ga-sub,.tg #learn .d{display:none}.tg .ph{align-items:center}";
+const LAYOUT_PANEL = "<style>" + PLAIN_STYLE + ".tg .hdr{padding:10px 20px;gap:8px 10px}.tg .wrap{padding:12px 20px 20px;gap:0}.tg .gw-pane{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.tg .gw-pane.off{height:0;overflow:hidden;visibility:hidden}" +
+  ".tg .g2,.tg .g3,.tg .kpis{gap:12px}.tg #gwIntel .g2,.tg #gwIntel .g3{margin-top:12px!important}.tg .panel:not(.mapbox):not(.kpi){padding:14px 16px}.tg .ph{margin-bottom:10px}.tg .kpi{padding:11px 14px 0}.tg .kpi .v{font-size:clamp(20px,1.8vw,24px);margin:2px 0 0}.tg .kpi svg{margin:4px -14px 0}" +
+  ".tg .mapbox,.tg .feedbox{height:clamp(360px,52vh,460px)}.tg #ring{width:150px;height:150px}.tg #ringl{gap:10px!important;grid-template-columns:repeat(2,minmax(0,1fr))}.tg #ringl>div>div:last-child{font-size:18px!important}.tg #ringl>.gw-zero{display:none}.tg .ringw{gap:12px;justify-content:center}.tg .ringw #ringl{flex-basis:100%}.tg #gwIntel .lrn{padding:7px 0}.tg #gwIntel .lrn b{font-size:15px}@media(max-width:1100px){.tg .feedbox{height:auto;max-height:420px}}</style>" +
+  "<script>var __name=window.__name||function(f){return f};(" + commandCenterLayout + ")(" + JSON.stringify(GATE_LOGO) + ")</script>";
 async function stats(env, range) {
   const days = range === "7d" ? 7 : 1;
   const since = Date.now() - days * 86400e3;
@@ -2588,7 +3296,7 @@ async function morningDigest(env) {
   const mode = await env.INTEL.get("attack:mode").then((v) => !!v).catch(() => false);
   const facts = "Last 24 hours. Blocked requests: " + blocked.n + " from " + blocked.ips + " IPs (all got a 403 and never reached the sites). Challenged: " + chal.n + ". Top blocked sources: " + (top.map((x) => (x.cc || "?") + " " + String(x.org || "").slice(0, 28) + " x" + x.n + " (" + String(x.reasons || "").replace(/\s*\+\d+/g, "").slice(0, 50) + ")").join("; ") || "none") + ". Honeypot login attempts captured: " + honey + ". Known attacker tools and networks being auto-blocked: " + (camp.ua.length + camp.asn.length) + ". Attack mode active: " + (mode ? "yes" : "no") + ".";
   let text = "";
-  try { const ai = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages: [{ role: "system", content: "You write a short morning security text message for a website owner. Plain English, at most 55 words, no markdown, no emojis. Say how many requests were blocked and anything notable. Use only the facts given and do not invent anything." }, { role: "user", content: facts }], max_tokens: 130 }); text = String((ai && ai.response) || "").trim(); } catch {}
+  try { const ai = await meteredAI(env, "emerging", { messages: [{ role: "system", content: "You write a short morning security text message for a website owner. Plain English, at most 55 words, no markdown, no emojis. Say how many requests were blocked and anything notable. Use only the facts given and do not invent anything." }, { role: "user", content: redactForInference(facts) }], max_tokens: 130 }); text = String((ai && ai.response) || "").trim(); } catch {}
   if (text.length < 20) text = "Blocked " + blocked.n + " requests from " + blocked.ips + " IPs and challenged " + chal.n + " in the last 24h. " + honey + " honeypot logins captured. Attack mode: " + (mode ? "on" : "off") + ".";
   await sendSendblue(env, "Threat Gateway morning report: " + text.slice(0, 430));
   await env.INTEL.put("digest:last", today, { expirationTtl: 172800 });
@@ -2641,9 +3349,9 @@ async function attackSummary(env, i) {
   if (!env.AI) return fallback;
   try {
     const p = new Promise((resolve) => setTimeout(() => resolve(fallback), 3000));
-    const run = env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { max_tokens: 60, messages: [
+    const run = meteredAI(env, "critical", { max_tokens: 60, messages: [
       { role: "system", content: "You write one short plain-English sentence (max 22 words) for a text-message alert saying what kind of attack this is and what the attacker wants. No greeting, no hedging, no markdown." },
-      { role: "user", content: "Host: " + i.host + "\nRequest: " + (i.path || "") + "\nCountry: " + (i.country || "?") + "\nNetwork: " + (i.asorg || "?") + "\nUser-agent: " + String(i.ua || "").slice(0, 80) + "\nSignals: " + String(i.reasons || "").slice(0, 300) + "\nListed on threat lists as: " + (why || "none") + "\nRule-based guess: " + fallback } ] })
+      { role: "user", content: redactForInference("Host: " + i.host + "\nRequest: " + String(i.path || "").split("?", 1)[0].slice(0, 160) + "\nCountry: " + (i.country || "?") + "\nNetwork: " + (i.asorg || "?") + "\nSignals: " + String(i.reasons || "").slice(0, 300) + "\nListed on threat lists as: " + (why || "none") + "\nRule-based guess: " + fallback) } ] })
       .then((r) => { const t = String((r && (r.response || r.result || "")) || "").replace(/\s+/g, " ").trim(); return t && t.length < 220 ? t : fallback; }).catch(() => fallback);
     return await Promise.race([run, p]);
   } catch { return fallback; }
@@ -3022,7 +3730,7 @@ async function generateIpAnalysis(env, input) {
   if (!env.AI) return { text: fallback, source: "signal summary" };
   try {
     const prompt="Explain this web-security decision in plain English for a non-expert. Do not identify a person, do not claim intent, and do not invent facts. Use 2 or 3 short sentences. Mention the strongest signals and the recorded delivery outcome. Decoy means a local fake response, not origin access. Do not infer delivery from score alone. Data: "+JSON.stringify({decision:input.decision,score:input.summary?.maxScore,threat:input.summary?.threatScore,automation:input.summary?.automationScore,behavior:input.summary?.behaviorScore,hits:input.summary?.hits,mitigated:input.summary?.mitigated,network:input.network,flags:input.flags,reasons:input.reasons});
-    const answer=await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast",{messages:[{role:"system",content:"You are a careful security dashboard explainer. Be factual, concise, and clear."},{role:"user",content:prompt}],max_tokens:180,temperature:0.2});
+    const answer=await meteredAI(env,"dashboard",{messages:[{role:"system",content:"You are a careful security dashboard explainer. Be factual, concise, and clear."},{role:"user",content:redactForInference(prompt)}],max_tokens:180,temperature:0.2});
     const text=String(answer?.response||"").trim();
     if (text) return { text, source: "Workers AI" };
   } catch (e) { console.error("IP AI failure", String(e?.message||e).slice(0,160)); }
@@ -3161,7 +3869,7 @@ async function dashboard(request, env, ctx) {
     analysisIp=canonicalClientIp(typeof body?.ip==="string"?body.ip.trim():null);
     if (!analysisIp || !isPublicLookupIp(analysisIp)) return Response.json({error:"Only a public IP can be analyzed."},{status:400});
   }
-  const expensive = (url.pathname === "/api/stats" || url.pathname === "/api/incidents" || url.pathname === "/api/threat-memory") && request.method === "GET" || (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis") && request.method === "POST";
+  const expensive = (url.pathname === "/api/stats" || url.pathname === "/api/incidents" || url.pathname === "/api/threat-memory" || url.pathname === "/api/intel") && request.method === "GET" || (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis") && request.method === "POST";
   if (expensive) {
     if (!env.RATE || typeof actor.sub !== "string" || !actor.sub || actor.sub.length>128) return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}});
     try {
@@ -3191,6 +3899,18 @@ async function dashboard(request, env, ctx) {
   if (url.pathname === "/api/threat-memory" && request.method === "GET") {
     try { return Response.json(await readThreatMemory(env),{headers:{"cache-control":"no-store"}}); }
     catch { return Response.json({error:"Threat memory unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
+  }
+  if (url.pathname === "/api/intel" && request.method === "GET") {
+    try { return Response.json(await readIntelligence(env),{headers:{"cache-control":"no-store"}}); }
+    catch { return Response.json({error:"Intelligence unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
+  }
+  if (url.pathname === "/api/intel" && request.method === "POST") {
+    const bytes=await boundedBody(request,2048), body=bytes ? itParse(new TextDecoder().decode(bytes),null) : null;
+    let result=null;
+    try { if (body) result=await intelligenceAction(env,body); }
+    catch { return Response.json({error:"Change was not saved."},{status:503,headers:{"cache-control":"no-store"}}); }
+    if (!result) return Response.json({error:"Invalid intelligence request."},{status:400,headers:{"cache-control":"no-store"}});
+    return Response.json(result,{status:result.error?409:200,headers:{"cache-control":"no-store"}});
   }
   if (url.pathname === "/api/incident-analysis" && request.method === "POST") {
     const bytes=await boundedBody(request,256);
@@ -3305,7 +4025,7 @@ async function dashboard(request, env, ctx) {
   if (url.pathname !== "/classic") page = (await loadDashCC(env)) || DASH;
   const healthWidget = "<script>(function dashboardHealthCard(){const panel=document.createElement(\"section\"),h=document.createElement(\"strong\"),status=document.createElement(\"p\");h.textContent=\"Threat Gateway health\";status.setAttribute(\"role\",\"status\");status.textContent=\"Checking feed and sync status…\";panel.append(h,status);panel.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px;font:inherit\";document.body.prepend(panel);const ts=(v)=>v?new Date(v).toLocaleString():\"not reported\";const item=(text)=>{const p=document.createElement(\"div\");p.textContent=text;panel.append(p)};const a=new AbortController(),tid=setTimeout(()=>a.abort(),6000);fetch(\"/api/health\",{credentials:\"same-origin\",signal:a.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json()}).then(d=>{status.textContent=\"Learning is observe-only. Candidate counts aren’t live blocks.\";item(d.feed?\"Threat feeds: \"+d.feed.live+\"/\"+d.feed.total+\" current at last refresh · \"+ts(d.feed.at)+(d.feed.stale?\" (status stale)\":\"\"):\"Threat feeds: status unavailable\");item(d.sync?\"WAF sync: \"+(d.sync.ok?\"last operation reported OK\":\"last operation failed\")+\" · \"+d.sync.items+\" entries · \"+ts(d.sync.at)+(d.sync.stale?\" (status stale)\":\"\")+(d.sync.atCapacity?\" · configured capacity reached\":\"\"):\"WAF sync: status unavailable\");item(d.learning&&d.learning.evidenceAvailable?\"Shadow candidates: \"+d.learning.ips+\" IPs, \"+d.learning.networks+\" networks · \"+ts(d.learning.at)+(d.learning.stale?\" (status stale)\":\"\"):\"Shadow candidates: managed WAF evidence unavailable\")}).catch(()=>{status.textContent=\"Health status unavailable. This does not mean there were zero events.\"}).finally(()=>clearTimeout(tid));})();</script>";
   const end = page.lastIndexOf("</body>");
-  if (end !== -1) page = page.slice(0,end) + ATTACK_INTELLIGENCE_PANEL + healthWidget + "<script>(function controlsPanel(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const h=document.createElement(\"strong\");h.textContent=\"Public app protection controls\";p.append(h);const status=document.createElement(\"p\");status.setAttribute(\"role\",\"status\");status.textContent=\"Checking…\";p.append(status);document.body.prepend(p);const button=(label,n)=>{const b=document.createElement(\"button\");b.type=\"button\";b.textContent=label;b.onclick=async()=>{if(n && !confirm(\"Pause only the custom Worker scanner for the public app for 15 minutes? Cloudflare edge settings are unchanged.\"))return;try{b.disabled=true;const r=await fetch(\"/api/detector-pause\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({host:\"play.scotthome.xyz\",minutes:n})});if(!r.ok)throw Error(\"HTTP \"+r.status);const j=await r.json();status.textContent=j.resumeAt?\"Pause saved through \"+new Date(j.resumeAt).toLocaleTimeString()+\". Cloudflare edge settings are unchanged.\":\"Resume saved. Cloudflare edge settings are unchanged.\";}catch(e){status.textContent=\"Could not save: \"+e.message;}finally{b.disabled=false}};p.append(b);};fetch(\"/api/health\",{credentials:\"same-origin\"}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(j=>{const date=j.publicDetectorPausedUntil;status.textContent=(date?\"Custom scanner pause recorded until \"+new Date(date).toLocaleTimeString()+\".\":\"No custom scan pause recorded.\")+\" Edge list: \"+(j.sync?.state||\"not reported\")+\".\";if(j.lastAlert)status.textContent+=\" Last alert: \"+j.lastAlert.state+\" on \"+j.lastAlert.host+\".\";if(j.canOperate){button(\"Pause custom scanner for 15 min\",15);button(\"Resume scanner\",0);}}).catch(()=>{status.textContent=\"Control status unavailable.\"});})();</script>" + "<script>(function shadowCard(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const line=(v,tag=\"div\")=>{const n=document.createElement(tag);n.textContent=v;p.append(n);return n;};line(\"Shadow policy comparison\",\"strong\");const status=line(\"Loading…\");status.setAttribute(\"role\",\"status\");document.body.append(p);const label={\"public-play\":\"Music app\",\"machine\":\"API / webhook\",\"browser\":\"Browser pages\",\"background\":\"Background requests\",\"asset\":\"Static assets\"};const timer=new AbortController(),job=setTimeout(()=>timer.abort(),6000);fetch(\"/api/shadow-policy\",{credentials:\"same-origin\",signal:timer.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json();}).then(d=>{if(!d.available){status.textContent=\"Data unavailable. The proposed policy is not enforcing.\";return;}const rows=d.rows||[];if(!rows.length){status.textContent=\"No comparable requests recorded yet. No production decisions changed.\";return;}const n=rows.reduce((s,r)=>s+Number(r.n||0),0),diff=rows.filter(r=>r.live!==r.proposed);status.textContent=\"Latest 24 hours · Worker-scored requests only · \"+n.toLocaleString()+\" estimated observations\"+(d.capped?\" · partial\":\"\")+\". Excludes requests stopped at the edge and fast-path traffic.\";const details=document.createElement(\"details\");const summary=document.createElement(\"summary\");summary.textContent=diff.length?\"Show proposal differences\":\"No differences in the observed data\";details.append(summary);for(const r of diff.slice(0,10)){const el=document.createElement(\"div\");el.textContent=(label[r.profile]||r.profile)+\" · \"+r.live+\" → \"+r.proposed+\" · \"+r.reason.replace(/-/g,\" \")+\" · \"+Number(r.n).toLocaleString();details.append(el);}p.append(details);}).catch(()=>{status.textContent=\"Comparison unavailable; no production decisions changed.\"}).finally(()=>clearTimeout(job));})();</script>" + page.slice(end);
+  if (end !== -1) page = page.slice(0,end) + ATTACK_INTELLIGENCE_PANEL + INTELLIGENCE_PANEL + healthWidget + "<script>(function controlsPanel(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const h=document.createElement(\"strong\");h.textContent=\"Public app protection controls\";p.append(h);const status=document.createElement(\"p\");status.setAttribute(\"role\",\"status\");status.textContent=\"Checking…\";p.append(status);document.body.prepend(p);const button=(label,n)=>{const b=document.createElement(\"button\");b.type=\"button\";b.textContent=label;b.onclick=async()=>{if(n && !confirm(\"Pause only the custom Worker scanner for the public app for 15 minutes? Cloudflare edge settings are unchanged.\"))return;try{b.disabled=true;const r=await fetch(\"/api/detector-pause\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({host:\"play.scotthome.xyz\",minutes:n})});if(!r.ok)throw Error(\"HTTP \"+r.status);const j=await r.json();status.textContent=j.resumeAt?\"Pause saved through \"+new Date(j.resumeAt).toLocaleTimeString()+\". Cloudflare edge settings are unchanged.\":\"Resume saved. Cloudflare edge settings are unchanged.\";}catch(e){status.textContent=\"Could not save: \"+e.message;}finally{b.disabled=false}};p.append(b);};fetch(\"/api/health\",{credentials:\"same-origin\"}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(j=>{const date=j.publicDetectorPausedUntil;status.textContent=(date?\"Custom scanner pause recorded until \"+new Date(date).toLocaleTimeString()+\".\":\"No custom scan pause recorded.\")+\" Edge list: \"+(j.sync?.state||\"not reported\")+\".\";if(j.lastAlert)status.textContent+=\" Last alert: \"+j.lastAlert.state+\" on \"+j.lastAlert.host+\".\";if(j.canOperate){button(\"Pause custom scanner for 15 min\",15);button(\"Resume scanner\",0);}}).catch(()=>{status.textContent=\"Control status unavailable.\"});})();</script>" + "<script>(function shadowCard(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const line=(v,tag=\"div\")=>{const n=document.createElement(tag);n.textContent=v;p.append(n);return n;};line(\"Shadow policy comparison\",\"strong\");const status=line(\"Loading…\");status.setAttribute(\"role\",\"status\");document.body.append(p);const label={\"public-play\":\"Music app\",\"machine\":\"API / webhook\",\"browser\":\"Browser pages\",\"background\":\"Background requests\",\"asset\":\"Static assets\"};const timer=new AbortController(),job=setTimeout(()=>timer.abort(),6000);fetch(\"/api/shadow-policy\",{credentials:\"same-origin\",signal:timer.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json();}).then(d=>{if(!d.available){status.textContent=\"Data unavailable. The proposed policy is not enforcing.\";return;}const rows=d.rows||[];if(!rows.length){status.textContent=\"No comparable requests recorded yet. No production decisions changed.\";return;}const n=rows.reduce((s,r)=>s+Number(r.n||0),0),diff=rows.filter(r=>r.live!==r.proposed);status.textContent=\"Latest 24 hours · Worker-scored requests only · \"+n.toLocaleString()+\" estimated observations\"+(d.capped?\" · partial\":\"\")+\". Excludes requests stopped at the edge and fast-path traffic.\";const details=document.createElement(\"details\");const summary=document.createElement(\"summary\");summary.textContent=diff.length?\"Show proposal differences\":\"No differences in the observed data\";details.append(summary);for(const r of diff.slice(0,10)){const el=document.createElement(\"div\");el.textContent=(label[r.profile]||r.profile)+\" · \"+r.live+\" → \"+r.proposed+\" · \"+r.reason.replace(/-/g,\" \")+\" · \"+Number(r.n).toLocaleString();details.append(el);}p.append(details);}).catch(()=>{status.textContent=\"Comparison unavailable; no production decisions changed.\"}).finally(()=>clearTimeout(job));})();</script>" + LAYOUT_PANEL + page.slice(end);
   return new Response(page, { headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
 }
 
@@ -3690,6 +4410,13 @@ const gateway = {
     if (!isAsset && !isNoiseTelemetry(request)) {
       recordShadowPolicy(env,url.hostname,profile,action,evaluateShadowPolicy(action,profile,sc,evidenceForRequest,behavior,override,passed||human));
     }
+    if (["allow","pass","challenge"].includes(action) && !override && !passed && !human && crawler !== "verified") {
+      try {
+        const policy = matchAdaptivePolicy(await activePolicies(env), { ip, host:url.hostname, path:url.pathname });
+        if (policy?.action === "block") { action = "block"; sc.reasons.push("adaptive:" + policy.id + " temporary block"); }
+        else if (policy?.action === "rate-limit" && env.RATE && await env.RATE.get(env.RATE.idFromName("adaptive:" + policy.id + ":" + ip)).hit() > IT_RATE_LIMIT) { action = "rate-limit"; sc.reasons.push("adaptive:" + policy.id + " temporary rate limit"); }
+      } catch { console.error("adaptive policy check failed"); }
+    }
     trace.detectorDecision = action;
     if (action === "rate-limit") {
       setOutcomes(429); record(action,429);
@@ -3732,12 +4459,13 @@ const gateway = {
       try { const cf = await cloudflareForensics(env, "24h"); await persistCloudflareSnapshot(env, cf); }
       catch (e) { console.error("snapshot failed", e && e.message); }
       await updateThreatMemory(env).catch((e) => console.error("threat memory failed", e && e.message));
+      await runIntelligence(env).catch((e) => console.error("intelligence failed", e && e.message));
       if (env.DB) await env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(Date.now() - 7 * 86400e3).run();
     })());
   },
 };
 export default gateway;
-export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence };
+export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, trainModel, normalizeSettings, activePolicies };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }
@@ -3785,9 +4513,39 @@ export class RateLimiter extends DurableObject {
       return true;
     });
   }
+  // Daily inference budget. Critical work may also draw on the emergency reserve.
+  async reserveInference(category, cost) {
+    if (!["critical","emerging","dashboard"].includes(category) || !Number.isInteger(cost) || cost < 1 || cost > 1000) return false;
+    const day=new Date().toISOString().slice(0,10);
+    return this.ctx.storage.transaction(async txn=>{
+      const old=await txn.get("inference-v1"), state=old?.day===day?old:{day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};
+      const bucket = state.used[category]+cost <= NEURON_BUDGET[category] ? category : category==="critical" && state.used.reserve+cost <= NEURON_BUDGET.reserve ? "reserve" : null;
+      if (!bucket) return false;
+      state.used[bucket]+=cost;
+      await txn.put("inference-v1",state);
+      return true;
+    });
+  }
+  async reserveProvider(name, limit) { return this.updateProvider(name, p => p.calls < limit && ++p.calls > 0); }
+  async recordProvider(name, ok) { return this.updateProvider(name, p => { p.lastOk=ok===true; p.at=Date.now(); if (!ok) p.failures++; return true; }); }
+  async updateProvider(name, change) {
+    if (!["groq","workers-ai"].includes(name)) return false;
+    const day=new Date().toISOString().slice(0,10);
+    return this.ctx.storage.transaction(async txn=>{
+      const old=await txn.get("inference-v1"), state=old?.day===day?old:{day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};
+      const p=state.providers[name] ||= {calls:0,failures:0,lastOk:null,at:null};
+      if (!change(p)) return false;
+      await txn.put("inference-v1",state);
+      return true;
+    });
+  }
+  async inferenceStatus() {
+    const day=new Date().toISOString().slice(0,10), state=await this.ctx.storage.get("inference-v1");
+    return state?.day===day ? state : {day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};
+  }
   async reserveDashboard(actor, route) {
-    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/incidents","/api/incident-analysis","/api/threat-memory"].includes(route)) return false;
-    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"||route==="/api/incidents"||route==="/api/threat-memory"?6:3;
+    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/incidents","/api/incident-analysis","/api/threat-memory","/api/intel"].includes(route)) return false;
+    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"||route==="/api/incidents"||route==="/api/threat-memory"?6:route==="/api/intel"?20:3;
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("dashboard-cost"), state=old?.window===window?old:{window,total:0,users:{}};
       const key=actor+":"+route, mine=Number(state.users[key]||0);

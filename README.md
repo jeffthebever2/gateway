@@ -139,3 +139,32 @@ still applies. An already verified page may remain in the in-memory cache for up
 An intentional dashboard update must review the fragment bytes and update the corresponding Worker digests in the
 same release. Do not normalize whitespace before hashing. During a mixed or incomplete rollout the built-in page is
 expected; never disable the integrity check to make an unreviewed KV update appear.
+
+## Adaptive intelligence
+
+Runs on the 30-minute schedule after threat memory, outside request handling. Tables are in `migrations/0005_intelligence.sql`. View and control it under the Protection tab of the dashboard or through `GET`/`POST /api/intel`.
+
+| Part | What it does |
+| --- | --- |
+| Baselines | Hourly per-host counts, median/MAD anomaly score after 48 clean hours, separate exploit score. Anomalous hours are excluded from later baselines. |
+| Patterns | Distributed, low-and-slow, probe-then-attack sequences, suspicious requests that got an origin success, unexpected methods. |
+| AI | Groq if `GROQ_API_KEY` is set (`GROQ_MODEL` optional), then Workers AI, then recorded facts. Only categories and counts are sent for campaign summaries. |
+| Hunting | Campaign objective, heuristic risk and confidence, reinvestigation only on material change, optional text alerts. |
+| Defenses | Temporary per-host rate limit or block of one address or path, replayed against 7 days of events, then shadow. |
+| Intelligence | Observed endpoints, CISA KEV and EPSS for technologies the operator lists. |
+| Learning | Operator labels, false positive/negative counts, a small logistic model (advisory only) with rollback. |
+
+### Defaults and safety
+
+- Enforcement is `off`. Auto-activation and campaign alerts are off. Nothing changes real traffic until the operator turns it on.
+- Policies only tighten a decision. Manual overrides, solved challenges and verified crawlers are never affected.
+- Policies expire (rate limit 1 hour, block 6 hours) and roll back if legitimate traffic matches.
+- The kill switch empties the live policy list. KV propagation and caching mean it can take about 90 seconds.
+
+### Limits
+
+- Allowed traffic is sampled 1 in 10, so replay can miss legitimate visitors. Review proposals before enabling auto-activation.
+- Request bodies and query strings are not logged, so API schemas are not learned.
+- Neuron figures are fixed over-estimates (100 per call) for this Worker only. Other Workers AI use on the account is not counted.
+- Escalation risk and objectives are heuristics, not forecasts.
+
