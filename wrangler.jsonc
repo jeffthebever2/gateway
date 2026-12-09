@@ -7,6 +7,8 @@
   "compatibility_date": "2026-11-01",
   "account_id": "a0c01e7692d33cb4602f72fd4f974c5a",
   "workers_dev": false,
+  // HEALTHCHECK_TOKEN is set outside this file; do not delete it on deploy.
+  "keep_vars": true,
   "preview_urls": false,
   "routes": [
     { "pattern": "*agentictrader.org/*", "zone_id": "516a0fb7d7534c446b61bba4077e3bf9" },

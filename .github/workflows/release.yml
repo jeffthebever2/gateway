@@ -26,13 +26,13 @@ jobs:
         run: npx wrangler d1 migrations apply threat-gateway --remote
       - name: Full release
         if: inputs.traffic == '100'
-        run: npx wrangler deploy --message "release ${GITHUB_SHA::7}"
+        run: npx wrangler deploy --keep-vars --message "release ${GITHUB_SHA::7}"
       - name: Staged release
         if: inputs.traffic != '100'
         run: |
           set -euo pipefail
           OLD=$(npx wrangler deployments status --json | jq -r '.versions[0].version_id')
-          NEW=$(npx wrangler versions upload --message "release ${GITHUB_SHA::7}" 2>&1 | tee /dev/stderr | grep -oE 'Worker Version ID: [0-9a-f-]+' | awk '{print $4}')
+          NEW=$(npx wrangler versions upload --keep-vars --message "release ${GITHUB_SHA::7}" 2>&1 | tee /dev/stderr | grep -oE 'Worker Version ID: [0-9a-f-]+' | awk '{print $4}')
           test -n "$OLD" && test -n "$NEW"
           P=${{ inputs.traffic }}
           npx wrangler versions deploy "$NEW@$P%" "$OLD@$((100-P))%" -y --message "staged ${P}% ${GITHUB_SHA::7}"
