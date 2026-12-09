@@ -148,7 +148,7 @@ Runs on the 30-minute schedule after threat memory, outside request handling. Ta
 | --- | --- |
 | Baselines | Hourly per-host counts, median/MAD anomaly score after 48 clean hours, separate exploit score. Anomalous hours are excluded from later baselines. |
 | Patterns | Distributed, low-and-slow, probe-then-attack sequences, suspicious requests that got an origin success, unexpected methods. |
-| AI | Groq if `GROQ_API_KEY` is set (`GROQ_MODEL` optional), then Workers AI, then recorded facts. Only categories and counts are sent for campaign summaries. |
+| AI | Campaign summaries try Groq, Google, Mistral and OpenRouter with the keys stored on the `default` AI Gateway, then Workers AI, then recorded facts. Protection → Technical details has a key check that tries each configured key. Only categories, counts and technology names are sent. |
 | Hunting | Campaign objective, heuristic risk and confidence, reinvestigation only on material change, optional text alerts. |
 | Defenses | Temporary per-host rate limit or block of one address or path, replayed against 7 days of events, then shadow. |
 | Intelligence | Observed endpoints, CISA KEV and EPSS for technologies the operator lists. |

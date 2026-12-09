@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateThreatMemory, runIntelligence, readIntelligence, intelligenceAction, scoreHour, detectPatterns, matchAdaptivePolicy,
-  redactForInference, investigateWithAI, trainModel, normalizeSettings, RateLimiter } from '../src/worker.js';
+  redactForInference, investigateWithAI, testKeys, trainModel, normalizeSettings, RateLimiter } from '../src/worker.js';
 
 const HOUR = 3600e3, DAY = 86400e3, now = Math.floor(Date.now() / HOUR) * HOUR + 60000;
 
@@ -71,13 +71,40 @@ test('redacts before inference and keeps budgets with a reserve for critical wor
   assert.equal(await gate.reserveInference('reserve', 100), false);
 });
 
-test('falls back from Groq to Workers AI to recorded facts', async (t) => {
+test('tries stored-key providers in order, then Workers AI, then recorded facts', async () => {
   const { RATE } = limiter();
-  t.mock.method(globalThis, 'fetch', async () => new Response('no', { status:500 }));
-  const env = { RATE, GROQ_API_KEY:'test', AI:{ run: async () => ({ response:'from workers' }) } };
+  const asked = [];
+  let working = 'mistral';
+  const env = { RATE, AI:{
+    run: async () => ({ response:'from workers' }),
+    gateway: (id) => ({ run: async ({ provider, headers }) => {
+      asked.push(provider);
+      assert.equal(id, 'default');
+      assert.deepEqual(Object.keys(headers), ['content-type']);
+      return provider === working ? Response.json({ choices:[{ message:{ content:'from stored' } }] }) : new Response('no', { status:404 });
+    } }) } };
+  assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from stored', source:'Mistral' });
+  assert.deepEqual(asked, ['groq', 'google-ai-studio', 'mistral']);
+  working = '';
   assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from workers', source:'Workers AI' });
   env.AI.run = async () => { throw new Error('down'); };
   assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'plain', source:'recorded signals' });
+});
+
+test('key check reports status and limits without ever returning a key', async (t) => {
+  const { RATE } = limiter();
+  t.mock.method(globalThis, 'fetch', async () => new Response('{"errors":[{"message":"bad"}]}', { status:401 }));
+  const env = { RATE, ABUSEIPDB_KEY:'super-secret-value', AI:{ run: async () => ({ response:'OK' }),
+    gateway: () => ({ run: async ({ provider }) => provider === 'groq'
+      ? new Response('{}', { headers:{ 'x-ratelimit-limit-requests':'1000' } })
+      : new Response('Incorrect API key provided: sk-abc123456789', { status:401 }) }) } };
+  const { results } = await testKeys(env);
+  const by = Object.fromEntries(results.map((r) => [r.name, r]));
+  assert.deepEqual([by.Groq.ok, by.Groq.limits], [true, ['ratelimit-limit-requests: 1000']]);
+  assert.equal(by.Mistral.ok, false);
+  assert.equal(by.AbuseIPDB.ok, false);
+  assert.equal(by.ThreatFox.detail, 'not set up');
+  assert.ok(!/super-secret|sk-abc/.test(JSON.stringify(results)));
 });
 
 test('settings default to safe values', () => {
