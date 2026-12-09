@@ -75,7 +75,7 @@ test('redacts before inference and keeps budgets with a reserve for critical wor
 test('tries stored-key providers in order, then Workers AI, then recorded facts', async () => {
   const { RATE } = limiter();
   const asked = [];
-  let working = 'mistral';
+  let working = 'google-ai-studio';
   const env = { RATE, AI:{
     run: async () => ({ response:'from workers' }),
     gateway: (id) => ({ run: async ({ provider, headers }) => {
@@ -84,8 +84,8 @@ test('tries stored-key providers in order, then Workers AI, then recorded facts'
       assert.deepEqual(Object.keys(headers), ['content-type']);
       return provider === working ? Response.json({ choices:[{ message:{ content:'from stored' } }] }) : new Response('no', { status:404 });
     } }) } };
-  assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from stored', source:'Mistral' });
-  assert.deepEqual(asked, ['openrouter', 'groq', 'google-ai-studio', 'mistral']);
+  assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from stored', source:'Google' });
+  assert.deepEqual(asked, ['openrouter', 'groq', 'google-ai-studio']);
   working = '';
   assert.deepEqual(await investigateWithAI(env, 'emerging', {}, 'plain'), { text:'from workers', source:'Workers AI' });
   env.AI.run = async () => { throw new Error('down'); };
@@ -102,7 +102,7 @@ test('key check reports status and limits without ever returning a key', async (
   const { results } = await testKeys(env);
   const by = Object.fromEntries(results.map((r) => [r.name, r]));
   assert.deepEqual([by.Groq.ok, by.Groq.limits], [true, ['ratelimit-limit-requests: 1000']]);
-  assert.equal(by.Mistral.ok, false);
+  assert.equal(by['Google'].ok, false);
   assert.equal(by.AbuseIPDB.ok, false);
   assert.equal(by.ThreatFox.detail, 'not set up');
   assert.ok(!/super-secret|sk-abc/.test(JSON.stringify(results)));
