@@ -30,6 +30,9 @@ test('groups a campaign, starts a new episode after quiet, and retains unknown o
   assert.equal(out.incidents.length, 3);
   const recent = out.incidents.find(x => x.type === 'secret-file probe' && x.requests === 3);
   assert.equal(recent.distinctIps, 3);
+  assert.equal(recent.distinctPaths, 2);
+  assert.equal(recent.durationMs, 3*60000);
+  assert.deepEqual(recent.targetHints, [{ name:'repository metadata paths', count:2 }, { name:'environment or credential file names', count:1 }]);
   assert.equal(recent.originContacted, 1);
   assert.equal(recent.originNotContacted, 1);
   assert.equal(recent.originUnknown, 1);
@@ -60,4 +63,13 @@ test('AI receives bounded incident facts without attacker paths, IPs or request 
   assert.equal(answer.source,'Workers AI');
   assert.doesNotMatch(input,/\.env|203\.0\.113\.7|samplePaths/);
   assert.match(input,/secret-file probe/);
+  assert.match(input,/environment or credential file names/);
+});
+
+test('incident analyst rejects a claim that local blocks received no HTTP response', async () => {
+  const incident = summarizeAttackIncidents([event(-1000,'GET /.env')], { now }).incidents[0];
+  const env = { AI:{ async run() { return {response:'The blocked request did not receive an HTTP response.'}; } } };
+  const answer = await explainAttackIncident(env,incident);
+  assert.equal(answer.source,'recorded signals');
+  assert.match(answer.text,/do not establish intent or a successful exploit/);
 });

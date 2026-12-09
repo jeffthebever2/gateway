@@ -49,7 +49,7 @@ function expose(source, names) {
 
 async function loadModule({ renderAuth = false } = {}) {
   let source = src.replace(/import\s*\{\s*DurableObject\s*\}\s*from\s*["']cloudflare:workers["'];?/, 'class DurableObject {}');
-  if (renderAuth) source = source.replace('const actor = await verifyAccessJWT(request);', 'const actor = {email:"operator@example.invalid",sub:"operator-id"};');
+  if (renderAuth) source = source.replace('const actor = await verifyAccessJWT(request);', renderAuth === 'viewer' ? 'const actor = {email:"viewer@example.invalid",sub:"viewer-id"};' : 'const actor = {email:"operator@example.invalid",sub:"operator-id"};');
   source = expose(source, ['makePass', 'checkPass', 'logEvent', 'dashboard', 'DASH', 'isNoiseTelemetry', 'inspectRequest', 'canonicalClientIp', 'resolveGatewayClient', 'recordGatewayControlEvent']);
   const generated = path.join(tempDir, 'worker-test-module.mjs');
   await fs.writeFile(generated, source);
@@ -336,6 +336,26 @@ try {
       }));
       assert.equal(response.status,200);assert.equal((await response.json()).source,'signal summary');
     }
+  });
+
+  await test('authenticated viewer can request an IP explanation but cannot change protection', async () => {
+    const mod=await loadModule({renderAuth:'viewer'}),f=fixture({values:{'ipintel:v3:8.8.8.8':{lookedAt:Date.now()}}});
+    trackRate(f);
+    const headers={origin:'https://dashboard.example','content-type':'application/json'};
+    const explanation=await invoke(mod,f,request('https://dashboard.example/api/ip-analysis',{
+      method:'POST',headers,body:JSON.stringify({ip:'8.8.8.8'})
+    }));
+    assert.equal(explanation.status,200);
+    assert.equal((await explanation.json()).source,'signal summary');
+    const override=await invoke(mod,f,request('https://dashboard.example/api/override',{
+      method:'POST',headers,body:JSON.stringify({ip:'8.8.8.8',action:'allow',ttl:900})
+    }));
+    assert.equal(override.status,403);
+    const crossOrigin=await invoke(mod,f,request('https://dashboard.example/api/ip-analysis',{
+      method:'POST',headers:{...headers,origin:'https://other.example'},body:JSON.stringify({ip:'8.8.8.8'})
+    }));
+    assert.equal(crossOrigin.status,403);
+    assert.equal(f.kvWrites.filter(w=>w.key.startsWith('override:')).length,0);
   });
 
   await test('control-event logging cannot retain a spoofed untrusted address', async () => {
