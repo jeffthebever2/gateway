@@ -667,7 +667,12 @@ function requestEvidence(url, method) {
     pathKey: rawPath.toLowerCase().replace(/\/{2,}/g, "/").slice(0, 200), suspicious: true,
   };
   const paths = inspectionVariants(rawPath).map((path) => path.replace(/\\/g, "/").replace(/\/{2,}/g, "/"));
-  const probe = paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
+  // These exact Copyparty assets are not reconnaissance just because their prefix starts with a dot.
+  // Keep query inspection, method checks, scoring and Cloudflare Access unchanged.
+  const copypartyAsset = url.hostname === "copyparty.scotthome.xyz" &&
+    (method === "GET" || method === "HEAD") &&
+    /^\/\.cpr\/w\/(?:ui\.css|browser\.css|up2k\.js)$/.test(rawPath);
+  const probe = !copypartyAsset && paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
   const suspiciousText = [...paths, ...inspectionVariants(rawQuery)].some((value) => EXPLOIT_RE.test(value) || EXPLOIT_RE2.test(value));
   return {
     probe, suspiciousText, abnormalMethod, urlTooLong: false,
