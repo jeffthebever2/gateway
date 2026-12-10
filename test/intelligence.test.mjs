@@ -132,6 +132,9 @@ test('policy lifecycle: propose, shadow, activate, enforce scope, roll back, kil
   assert.equal(one('SELECT COUNT(*) AS n FROM it_policies').n, 0, 'nothing is proposed while mode is off');
   await intelligenceAction(env, { op:'settings', settings:{ adaptiveMode:'enforce' } }, now);
   const firstRun = await runIntelligence(env, now); assert.deepEqual(firstRun.failed, []);
+  const reviewUsage = (await readIntelligence(env, now)).ai.usage.providers['jev-rule-review'];
+  assert.equal(reviewUsage.lastOk, true);
+  assert.equal(reviewUsage.failures, 0);
   const policy = one("SELECT * FROM it_policies WHERE kind='ip' AND state='shadow'");
   assert.ok(policy, 'replayed proposal starts in shadow');
   assert.deepEqual(await env.INTEL.get('intel:policies', 'json') ?? [], [], 'shadow does not enforce');
@@ -168,7 +171,7 @@ test('replay rejects a source that also has legitimate traffic', async () => {
   assert.equal(one("SELECT state FROM it_policies WHERE kind='ip'").state, 'rejected');
 });
 
-test('Jeff AI review is mandatory and can only veto a proposed enforcement rule', async () => {
+test('JEV AI review is mandatory and can only veto a proposed enforcement rule', async () => {
   const { env, add, one } = d1();
   for (let i = 0; i < 30; i++) add(now - HOUR + i, '45.83.64.55', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
   await updateThreatMemory(env, now);
