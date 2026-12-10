@@ -2174,7 +2174,7 @@ async function replayPolicy(env, p, since) {
 }
 // JEV AI is a required independent safety check for every proposed live rule. The input is
 // deliberately aggregate and redacted: it can reject unsafe ideas, not invent new targets.
-async function reviewPolicyWithJeffAI(env, policy, replay, investigation) {
+async function reviewPolicyWithJevAI(env, policy, replay, investigation) {
   const gate = env.RATE?.get(env.RATE.idFromName("inference-budget"));
   if (!env.AI?.run || !gate || !await gate.reserveProvider("jev-rule-review", 150).catch(() => false))
     return { approved:false, status:"unavailable", detail:"JEV AI review unavailable; rule was not approved" };
@@ -2227,7 +2227,7 @@ async function proposePolicies(env, investigations, now) {
       const result = await replayPolicy(env, { host, kind:e.kind, value:e.value }, now - 7 * IT_DAY);
       if (!result.matched) continue;
       const replayPassed = result.legit === 0 && result.matched >= 5;
-      const review = replayPassed ? await reviewPolicyWithJeffAI(env, { host, kind:e.kind, value:e.value, action }, result, inv) : { approved:false, status:"not-needed", detail:"Replay did not qualify for review" };
+      const review = replayPassed ? await reviewPolicyWithJevAI(env, { host, kind:e.kind, value:e.value, action }, result, inv) : { approved:false, status:"not-needed", detail:"Replay did not qualify for review" };
       const passed = replayPassed && review.approved;
       await env.DB.prepare("INSERT OR REPLACE INTO it_policies (id,campaign_id,host,kind,value,action,state,created,changed,checked,expires,matched,legit,shadow_hits,reason,ai_review,ai_reviewed_at,ai_review_detail) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)")
         .bind(id, inv.id, host, e.kind, e.value, action, passed ? "shadow" : "rejected", now, now, now, passed ? now + IT_DAY : 0, result.matched, result.legit,
