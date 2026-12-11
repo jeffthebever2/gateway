@@ -860,6 +860,8 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
   }
   const cloudOrigin = !verifiedBot && !!cf.asOrganization && HOSTING_RE.test(cf.asOrganization);
   if (cloudOrigin) add("automation", 10, "cloud hosting (weak signal)");
+  // A page view from a datacenter with a desktop or phone browser name is a VPN, a proxy or a bot dressed as a browser.
+  if (cloudOrigin && !isAsset && /^Mozilla\/5\.0 /.test(ua) && !BOT_UA_RE.test(ua)) add("automation", 15, "browser on a datacenter network (likely VPN or proxy)");
   const rawBotScore = Number(bm.score);
   const botScore = Number.isInteger(rawBotScore) && rawBotScore >= 1 && rawBotScore <= 99 ? rawBotScore : null;
   if (Number.isFinite(botScore) && !verifiedBot) {
@@ -892,6 +894,8 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
     if (/login|admin|auth|signin|wp-|xmlrpc|ssh|ftp/i.test(reqUrl.pathname) && (cats.has("brute force") || cats.has("attackers"))) add("threat", 20, "brute-force source on login path");
     if (method === "POST" && cats.has("spam bots")) add("threat", 20, "spam source posting");
     if (cats.has("anonymizer") && (hostile || (method !== "GET" && method !== "HEAD"))) add("threat", 15, "anonymizer with hostile or write request");
+    // Nobody legitimate reaches these sites through a VPN, open proxy or Tor: enough on its own to require a check.
+    if (cats.has("anonymizer") && !verifiedBot) add("threat", 25, "VPN, proxy or Tor network");
   }
   if (probeCurrent) add("threat", 45, "probe path");
   if (exploitCurrent) add("threat", 45, "exploit-like path");
@@ -1015,6 +1019,7 @@ function runSecuritySelfTest() {
     { id: "mcp-client", label: "MCP client prohibited without origin access", ip: "192.0.2.45", path: "/", expected: "block", request: { headers: headers({ "user-agent": "mcp/1.0.0" }), cf: baseCf }, behavior: behavior() },
     { id: "method-query-abuse", label: "Suspicious method and query", ip: "198.51.100.110", path: "/api?cmd=cat%20/etc/passwd", expected: "challenge", request: { method: "TRACE", headers: headers({}), cf: baseCf }, behavior: behavior() },
     { id: "spoofed-client-hints", label: "Browser UA with stale hard-coded client hints on a cloud host", ip: "203.0.113.120", path: "/", expected: "challenge", request: { headers: headers({ "sec-ch-ua": "\"Chromium\";v=\"120\", \"Not.A/Brand\";v=\"99\"" }), cf: { ...baseCf, asOrganization: "Vultr Holdings, LLC" } }, behavior: behavior() },
+    { id: "datacenter-browser", label: "Clean browser on a datacenter network (VPN or proxy)", ip: "203.0.113.121", path: "/", expected: "challenge", request: { headers: headers({}), cf: { ...baseCf, asOrganization: "Vultr Holdings, LLC" } }, behavior: behavior() },
     { id: "stale-browser-alone", label: "Old but consistent browser on a home network", ip: "198.51.100.121", path: "/", expected: "allow", request: { headers: headers({ "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "sec-ch-ua": "\"Chromium\";v=\"120\", \"Not.A/Brand\";v=\"99\"" }), cf: baseCf }, behavior: behavior() }
   ];
   const severity = { allow: 0, challenge: 1, block: 2 };
@@ -1223,7 +1228,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-03-gateway-security-v5";
+const GATEWAY_POLICY_VERSION = "2026-12-11-gateway-security-v6";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
@@ -3070,7 +3075,7 @@ async function getAccessKeys() {
   });
   return accessKeys.loading;
 }
-async function verifyAccessJWT(request) {
+async function verifyAccessJWT(request, { anyAud = false } = {}) {
   const token = request.headers.get("cf-access-jwt-assertion") || "";
   const parts = token.split(".");
   if (parts.length !== 3) return false;
@@ -3078,7 +3083,8 @@ async function verifyAccessJWT(request) {
     const header = JSON.parse(new TextDecoder().decode(accessBytes(parts[0])));
     const claims = JSON.parse(new TextDecoder().decode(accessBytes(parts[1])));
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-    if (header.alg !== "RS256" || !aud.includes(ACCESS_AUD) || claims.iss !== ACCESS_ISSUER) return false;
+    const audOk = anyAud ? aud.length > 0 && aud.every((a) => typeof a === "string" && /^[0-9a-f]{32,128}$/i.test(a)) : aud.includes(ACCESS_AUD);
+    if (header.alg !== "RS256" || !audOk || claims.iss !== ACCESS_ISSUER) return false;
     if (!claims.exp || Number(claims.exp) * 1000 <= Date.now()) return false;
     const jwk = (await getAccessKeys()).find((k) => k.kid === header.kid && k.kty === "RSA");
     if (!jwk) return false;
@@ -3090,6 +3096,33 @@ async function verifyAccessJWT(request) {
   }
 }
 
+// The operator's own Cloudflare Access session. Access authenticates at the edge before this Worker runs, and a
+// signed team token for OPERATOR_EMAIL is the strongest identity the gateway can see. Any Access app audience counts,
+// because every one of them is signed by the same team issuer for the same person.
+const operatorTokens = new Map();
+async function verifiedOperator(request, env) {
+  const expected = String(env.OPERATOR_EMAIL || "").trim().toLowerCase();
+  const token = request.headers.get("cf-access-jwt-assertion") || "";
+  if (!expected || token.length < 40 || token.length > 8192) return false;
+  const known = operatorTokens.get(token);
+  if (known) { if (known > Date.now()) return true; operatorTokens.delete(token); }
+  const claims = await verifyAccessJWT(request, { anyAud: true });
+  if (!claims || String(claims.email || "").trim().toLowerCase() !== expected) return false;
+  if (operatorTokens.size > 200) operatorTokens.clear();
+  operatorTokens.set(token, Math.min(Number(claims.exp) * 1000, Date.now() + 10 * 60000));
+  return true;
+}
+const ownerCleared = new Map();
+// A verified operator visit lifts an automatic block on that address, so one false positive cannot lock Will out
+// of every site for days. Manual block overrides are never touched.
+function clearOwnerAutoBlock(env, ctx, ip) {
+  const key = autoKey(ip);
+  if (!key || Date.now() - (ownerCleared.get(key) || 0) < 600000) return;
+  ownerCleared.set(key, Date.now());
+  if (ownerCleared.size > 500) ownerCleared.clear();
+  autoCache.delete(key);
+  ctx.waitUntil(env.INTEL.get("auto:" + key).then((v) => v ? env.INTEL.delete("auto:" + key) : null).catch(() => {}));
+}
 
 function isPublicLookupIp(ip) {
   const n = ip4ToInt(ip);
@@ -3361,6 +3394,7 @@ async function learnAuto(env, ip, asorg, reason) {
   const key = autoKey(ip); if (!key || !isPublicLookupIp(ip)) return;
   const lo = String(asorg || "").toLowerCase();
   if ((await autoExempt(env)).some((x) => x && lo.includes(x))) return;
+  if (await env.INTEL.get("owner:" + ip, { cacheTtl: 300 }).catch(() => null)) return; // the operator's own address
   const now = Date.now();
   const nk0 = netKey(ip);
   if (nk0 && !(recentSeen.get(nk0) > now - 300000)) { recentSeen.set(nk0, now); if (recentSeen.size > 2000) recentSeen.clear(); await env.INTEL.put("recent:" + nk0, JSON.stringify({ ip, at: now }), { expirationTtl: 3600 }).catch(() => {}); }
@@ -4355,6 +4389,30 @@ async function trapHosts(env) {
   return trapCache.hosts;
 }
 let cfgCache = { at: 0, v: {} };
+// Countries allowed on normal (non-trap) hosts. cfg.allowCountries overrides the US-only default; an empty list or
+// cfg.countryPolicy === "off" turns the country rule off.
+function allowedCountrySet(cfg) {
+  if (cfg && cfg.countryPolicy === "off") return null;
+  const list = Array.isArray(cfg?.allowCountries) ? cfg.allowCountries : ["US"];
+  const set = new Set(list.map((c) => String(c).trim().toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c)));
+  return set.size ? set : null;
+}
+// Overnight the operator is asleep and nobody else should be browsing, so the gateway runs at attack-mode level 0
+// strictness: anything already worth a check is blocked and borderline page views are checked. Times are the
+// operator's local time; cfg.night = { off, start, end } in whole hours adjusts it.
+const NIGHT_TZ = "America/Kentucky/Louisville";
+function localHour(now = new Date(), tz = NIGHT_TZ) {
+  try { return Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", hourCycle: "h23" }).format(now)) % 24; }
+  catch { return (now.getUTCHours() + 19) % 24; }
+}
+function overnightMode(cfg, now = new Date()) {
+  const n = (cfg && cfg.night) || {};
+  if (n.off) return null;
+  const start = Number.isInteger(n.start) ? n.start : 0, end = Number.isInteger(n.end) ? n.end : 7;
+  const h = localHour(now);
+  const on = start <= end ? h >= start && h < end : h >= start || h < end;
+  return on ? { level: 0, reason: "overnight strict mode", auto: true, night: true } : null;
+}
 async function cfgCached(env) {
   const now = Date.now();
   if (now - cfgCache.at < 30000) return cfgCache.v;
@@ -4450,6 +4508,21 @@ const gateway = {
     const acmeValidation = !dummyActive && /^(GET|HEAD)$/.test(request.method) &&
       /^\/\.well-known\/acme-challenge\/[A-Za-z0-9_-]+$/.test(url.pathname) &&
       !url.search && !initialEvidence.suspicious;
+    // The operator, signed in through Cloudflare Access, is never scored as a stranger on their own apps. Their apps
+    // stream, poll and post (editors, websockets, uploads), which the anonymous-visitor rules would otherwise block.
+    if (!isTrap && overrideForRequest?.action !== "block" && await verifiedOperator(request, env)) {
+      trace.detectorDecision = "allow";
+      markOwner(env, ctx, ip);
+      clearOwnerAutoBlock(env, ctx, ip);
+      const response = await fetchGatewayOrigin(request, trace);
+      if (!isNoiseTelemetry(request)) {
+        recordGatewayControlEvent(request, env, ctx, "allow", response.status, "verified operator (Cloudflare Access session)", {
+          detector_decision: "allow", delivery: "origin", origin_contacted: 1, suspicious: 0, coverage_code: "operator-session",
+          mitigationSource: "Threat Gateway · operator session"
+        });
+      }
+      return response;
+    }
     const botPolicy = automatedClientPolicy(request);
     // Enforce identified automation before clearance endpoints, a detector pause,
     // cached assets, or decoy selection. Only an explicit operator override can
@@ -4464,6 +4537,22 @@ const gateway = {
         mitigationSource: "Threat Gateway · automated client blocked"
       });
       if (suspicious) noteVisitor(ctx, env, request, ip, 1);
+      cancelInspectionBody(request);
+      return blockResponse(url.hostname, ip, request.headers.get("cf-ray") || "", {}, request.cf?.country);
+    }
+    const cfgEarly = await cfgCached(env);
+    // Normal sites are US-only. Trap hosts stay open to everyone so they keep collecting intelligence.
+    const allowedCountries = allowedCountrySet(cfgEarly);
+    if (allowedCountries && !isTrap && !acmeValidation && overrideForRequest?.action !== "allow" &&
+        !allowedCountries.has(String(request.cf?.country || "").toUpperCase())) {
+      trace.detectorDecision = "block";
+      const suspicious = initialEvidence.suspicious || honeyPath || tripwire;
+      recordGatewayControlEvent(request, env, ctx, "block", 403, "outside the allowed countries (sites are US-only)", {
+        suspicious: suspicious ? 1 : 0, threat_score: initialEvidence.probe ? 45 : 0,
+        coverage_code: "url-complete;body-unread-policy-block", mitigationSource: "Threat Gateway · country policy"
+      });
+      if (suspicious) noteVisitor(ctx, env, request, ip, 1);
+      if (suspicious) ctx.waitUntil(learnAuto(env, ip, request.cf?.asOrganization || "", "probe from outside the allowed countries").catch(() => {}));
       cancelInspectionBody(request);
       return blockResponse(url.hostname, ip, request.headers.get("cf-ray") || "", {}, request.cf?.country);
     }
@@ -4666,7 +4755,7 @@ const gateway = {
       }
     }
     if (!isAsset && (action === "allow" || action === "challenge" || action === "pass") && !(override && override.action === "allow") && crawler !== "verified") {
-      const am = await attackModeState(env);
+      const am = await attackModeState(env) || (!isTrap && !passed && !human ? overnightMode(cfg) : null);
       if (am) {
         const lvl = Number(am.level) || 0, why = "attack mode L" + lvl + ": " + am.reason;
         const machine = profile === "machine" || profile === "background";
@@ -4751,7 +4840,7 @@ const gateway = {
   },
 };
 export default gateway;
-export { score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, jevCheck, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
+export { overnightMode, allowedCountrySet, localHour, score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, jevCheck, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }

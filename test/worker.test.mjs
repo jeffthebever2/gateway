@@ -29,7 +29,8 @@ test("real browsers are allowed", () => {
     ["Samsung Internet", page("Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/28.0 Chrome/130.0.0.0 Mobile Safari/537.36", { "sec-ch-ua": '"Chromium";v="130", "Samsung Internet";v="28.0"', "sec-ch-ua-mobile": "?1", "sec-ch-ua-platform": '"Android"' })],
   ];
   for (const [name, headers] of browsers) assert.equal(action(score(req(headers, home), "198.51.100.1", null, false, {})), "allow", name);
-  assert.equal(action(score(req(browsers[0][1], cloud), "198.51.100.1", null, false, {})), "allow", "real Chrome on a cloud VPN");
+  // Under the operator's posture a browser on a datacenter network (a VPN or proxy) is checked, not let straight in.
+  assert.equal(action(score(req(browsers[0][1], cloud), "198.51.100.1", null, false, {})), "challenge", "real Chrome on a cloud VPN");
 });
 
 test("fake browsers are challenged", () => {
