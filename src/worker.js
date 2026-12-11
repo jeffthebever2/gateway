@@ -1228,7 +1228,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-11-gateway-security-v6";
+const GATEWAY_POLICY_VERSION = "2026-12-11-gateway-security-v7";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
@@ -1976,23 +1976,35 @@ async function askStoredProvider(env, p, messages) {
   finally { clearTimeout(timer); }
 }
 // Stored-key providers first, Workers AI as backup, recorded facts if none answers.
-async function investigateWithAI(env, category, facts, fallback) {
+// The analyst explains; the gateway counts. Exact numbers are appended from current data, so the model is told not
+// to write any, and answers that invent numbers, intent or installed software are discarded for the next provider.
+const ANALYST_PROMPT = "You are the security analyst for one person's small set of websites. In at most 2 short sentences of everyday " +
+  "English, say what this activity looks like and whether it put anything real at risk. In the JSON facts, decoyOnly means it only " +
+  "reached decoy pages that run no software, contained means nothing reached a real app, and techniques describe what the " +
+  "requests looked for. Write no numbers or digits: exact counts are shown separately. Say what the requests looked for, never " +
+  "that the sites run that software. Do not claim intent, goals, who is behind it, a vulnerability, or a break-in.";
+function acceptableSummary(text) {
+  const t = String(text || "");
+  if (!t || t.length > 600 || /\d/.test(t)) return false;
+  return !/\b(?:goal|intend|intent|aim(?:ed|s)? to|tried to (?:steal|gain|break)|attacker group|hackers? from|vulnerab|compromis|breach|break-?in|succeeded|wordpress (?:sites?|install)|running wordpress)/i.test(t);
+}
+async function investigateWithAI(env, category, facts, fallback, accept = () => true) {
   const gate = env.RATE?.get(env.RATE.idFromName("inference-budget"));
   if (!gate) return { text:fallback, source:"recorded signals" };
   const messages = [
-    { role:"system", content:"Summarize this observed web-security campaign in at most 2 short sentences of everyday English that a non-technical person understands. Use only the JSON facts. Do not claim intent, attribution, a vulnerability or a successful exploit." },
+    { role:"system", content:ANALYST_PROMPT },
     { role:"user", content:redactForInference(JSON.stringify(facts)) }];
   for (const p of env.AI?.gateway ? STORED_PROVIDERS : []) {
     if (!await gate.reserveProvider(p.name, p.limit).catch(() => false)) continue;
     const text = await askStoredProvider(env, p, messages).catch(() => "");
     await gate.recordProvider(p.name, !!text).catch(() => {});
-    if (text) return { text, source:p.label };
+    if (text && accept(text)) return { text, source:p.label };
   }
   if (env.AI && await gate.reserveInference(category, NEURON_COST).catch(() => false)) {
     try {
       const text = String((await env.AI.run(WORKERS_AI_MODEL, { messages, max_tokens:150, temperature:0.1 }))?.response || "").trim().slice(0, 800);
       await gate.recordProvider("workers-ai", !!text).catch(() => {});
-      if (text) return { text, source:"Workers AI" };
+      if (text && accept(text)) return { text, source:"Workers AI" };
     } catch { await gate.recordProvider("workers-ai", false).catch(() => {}); }
   }
   return { text:fallback, source:"recorded signals" };
@@ -2104,18 +2116,22 @@ async function jevCheck(env, facts, summary) {
 }
 
 /* Phase 4: investigate campaigns, not single addresses. */
-function assessCampaign(c, stages, relevant = [], now = Date.now()) {
+function assessCampaign(c, stages, relevant = [], now = Date.now(), decoyHosts = new Set()) {
   const types = [...new Set(stages.map(s => s.type))], hosts = [...new Set(stages.map(s => s.host))];
   const sum = (k) => stages.reduce((n,s) => n + s[k], 0);
   const exploit = types.some(t => t === "possible exploit" || t === "traversal attempt");
   const objective = types.includes("secret-file probe") ? "credential or secret theft" : types.includes("login probing") ? "account access" : exploit || types.includes("software probing") ? "finding exploitable software" : "reconnaissance";
   const origin = sum("origin_contacted"), active = now - c.last_seen < IT_DAY;
-  const risk = itClamp((active ? 10 : 0) + 8 * types.length + 6 * (hosts.length - 1) + Math.min(20, 5 * (c.episodes - 1)) +
-    Math.min(20, 3 * Math.log2(1 + c.requests)) + Math.min(10, 2 * (c.sources - 1)) + (exploit ? 10 : 0) + (origin ? 25 : 0) + (relevant.length ? 20 : 0));
+  // Probes that only reached decoy pages, or that were all stopped before any real app, are noise to watch, not an
+  // emergency: they stay below the alert line (70) so a blocked scanner never texts the operator.
+  const decoyOnly = hosts.length > 0 && hosts.every((h) => decoyHosts.has(String(h).toLowerCase())), contained = origin === 0;
+  const raw = itClamp((active ? 10 : 0) + 8 * types.length + 6 * (hosts.length - 1) + Math.min(20, 5 * (c.episodes - 1)) +
+    Math.min(20, 3 * Math.log2(1 + c.requests)) + Math.min(10, 2 * (c.sources - 1)) + (exploit ? 10 : 0) + (origin ? 25 : 0) + (relevant.length && !decoyOnly ? 20 : 0));
+  const risk = contained ? Math.min(raw, decoyOnly ? 45 : 65) : raw;
   return { objective, risk, confidence:campaignConfidence({ ...c, techniques:types.length }, now),
-    facts:{ techniques:types, hosts:hosts.length, requests:c.requests, sources:c.sources, episodes:c.episodes, blocked:sum("blocked"), challenged:sum("challenged"), originContacted:origin, relevantTechnologies:relevant },
+    facts:{ techniques:types, hosts:hosts.length, requests:c.requests, sources:c.sources, episodes:c.episodes, blocked:sum("blocked"), challenged:sum("challenged"), originContacted:origin, relevantTechnologies:relevant, contained, decoyOnly },
     // Changes only when something meaningful changes, so quiet repeats are not reinvestigated.
-    signature:[types.sort().join(","), hosts.length, Math.floor(Math.log2(1 + c.requests)), Math.floor(Math.log2(1 + c.sources)), origin > 0, relevant.join(",")].join("|") };
+    signature:[types.sort().join(","), hosts.length, Math.floor(Math.log2(1 + c.requests)), Math.floor(Math.log2(1 + c.sources)), origin > 0, relevant.join(","), decoyOnly].join("|") };
 }
 async function huntThreats(env, settings, now) {
   const campaigns = await itAll(env, `SELECT c.*, (SELECT COUNT(*) FROM tm_indicators i WHERE i.campaign_id=c.id AND i.kind='ip') AS sources
@@ -2125,30 +2141,38 @@ async function huntThreats(env, settings, now) {
   const [stages, paths, previous] = await Promise.all([
     itAll(env, "SELECT * FROM tm_stages WHERE campaign_id IN (SELECT value FROM json_each(?))", ids),
     itAll(env, "SELECT campaign_id,value FROM tm_indicators WHERE kind='path' AND campaign_id IN (SELECT value FROM json_each(?))", ids),
-    itAll(env, "SELECT campaign_id,signature,summary,source,alerted FROM it_investigations WHERE campaign_id IN (SELECT value FROM json_each(?))", ids)]);
+    itAll(env, "SELECT campaign_id,signature,summary,source,alerted,facts FROM it_investigations WHERE campaign_id IN (SELECT value FROM json_each(?))", ids)]);
+  const decoyHosts = await trapHosts(env).catch(() => new Set());
   const before = new Map(previous.map(p => [p.campaign_id, p])), out = [];
   const [model] = await itAll(env, "SELECT version,weights FROM it_models WHERE status='active' LIMIT 1"), weights = model ? itParse(model.weights, null) : null;
   let calls = 0;
-  const assessed = campaigns.map(c => ({ c, a:assessCampaign(c, stages.filter(s => s.campaign_id === c.id), relevantTechnologies(paths.filter(p => p.campaign_id === c.id).map(p => p.value), settings.technologies), now) }))
+  const assessed = campaigns.map(c => ({ c, a:assessCampaign(c, stages.filter(s => s.campaign_id === c.id), relevantTechnologies(paths.filter(p => p.campaign_id === c.id).map(p => p.value), settings.technologies), now, decoyHosts) }))
     .sort((x,y) => y.a.risk - x.a.risk);
   for (const { c, a } of assessed) {
     // Advisory only: shown to the operator, never used to enforce.
     if (weights) a.facts.model = { version:model.version, malicious:Math.round(100 * predict(weights, campaignFeatures(c, stages.filter(s => s.campaign_id === c.id)))) };
     const old = before.get(c.id), changed = !old || old.signature !== a.signature;
     const many = (n, one, other) => n + " " + (n === 1 ? one : other);
-    const fallback = `${many(c.requests, "suspicious request", "suspicious requests")} from ${many(c.sources, "address", "addresses")} on ${many(a.facts.hosts, "site", "sites")}. ${a.facts.originContacted ? many(a.facts.originContacted, "request", "requests") + " got through to your site." : "None got through to your site."}`;
-    let summary = old && !changed ? { text:old.summary, source:old.source } : { text:fallback, source:"recorded signals" };
+    const fallback = `${many(c.requests, "suspicious request", "suspicious requests")} from ${many(c.sources, "address", "addresses")} on ${many(a.facts.hosts, "site", "sites")}. ${a.facts.originContacted ? many(a.facts.originContacted, "request", "requests") + " got through to your site." : a.facts.decoyOnly ? "It only reached decoy pages." : "None got through to your site."}`;
+    // The analyst sentence is kept between runs; the counts after it are rebuilt every run so they never go stale.
+    const oldFacts = old ? itParse(old.facts, {}) : {};
+    let analyst = old && !changed && oldFacts.aiText && acceptableSummary(oldFacts.aiText) ? { text:oldFacts.aiText, source:oldFacts.aiSource || old.source } : null;
     const wantsAI = changed && settings.aiEnabled && a.risk >= 40, deferred = wantsAI && calls >= 5;
     if (wantsAI && !deferred) {
-      calls++; summary = await investigateWithAI(env, a.risk >= 70 ? "critical" : "emerging", { objective:a.objective, ...a.facts, model:undefined }, fallback);
-      const jev = await jevCheck(env, { objective:a.objective, ...a.facts, model:undefined }, summary.text);
+      calls++;
+      const facts = { objective:a.objective, ...a.facts, model:undefined };
+      const answer = await investigateWithAI(env, a.risk >= 70 ? "critical" : "emerging", facts, "", acceptableSummary);
+      analyst = answer.text ? answer : null;
+      const jev = analyst ? await jevCheck(env, facts, analyst.text) : null;
       if (jev) {
-        // A summary the checker thinks is not supported by the facts is replaced with the plain recorded facts.
-        if (jev.faithful < 0.5 && summary.source !== "recorded signals") { jev.replaced = true; summary = { text:fallback, source:"recorded signals" }; }
+        // A summary the checker thinks is not supported by the facts is dropped; the recorded facts remain.
+        if (jev.faithful < 0.5) { jev.replaced = true; analyst = null; }
         jev.disagree = (a.risk >= 70 && jev.attack < 0.3) || (a.risk < 40 && jev.attack > 0.7);
         a.facts.jev = jev;
       }
-    }
+    } else if (deferred && old) analyst = oldFacts.aiText && acceptableSummary(oldFacts.aiText) ? { text:oldFacts.aiText, source:oldFacts.aiSource || old.source } : null;
+    if (analyst) { a.facts.aiText = analyst.text; a.facts.aiSource = analyst.source; }
+    const summary = analyst ? { text:analyst.text + " " + fallback, source:analyst.source } : { text:fallback, source:"recorded signals" };
     let alerted = Number(old?.alerted) || 0;
     if (settings.alerts && a.risk >= 70 && now - alerted > IT_DAY && env.RATE) {
       const gate = env.RATE.get(env.RATE.idFromName("alerts:global"));
@@ -2176,11 +2200,12 @@ const policyPathAllowed = (path) => path.length > 3 && path !== "/" && !path.sta
 // Legitimate evidence: solved challenges, passes, or clean requests the origin answered normally.
 async function replayPolicy(env, p, since) {
   const target = p.kind === "ip" ? "ip = ?" : "LOWER(SUBSTR(path, INSTR(path,' ')+1)) = ?";
-  const [row] = await itAll(env, `WITH hit AS (SELECT ip,weight FROM events WHERE ts > ? AND host = ? AND ${target})
+  const [row] = await itAll(env, `WITH hit AS (SELECT ip,weight,action FROM events WHERE ts > ? AND host = ? AND ${target})
     SELECT (SELECT COALESCE(SUM(weight),0) FROM hit) AS matched,
+      (SELECT COALESCE(SUM(weight),0) FROM hit WHERE action NOT IN ('block','reject','decoy','rate-limit')) AS leaked,
       (SELECT COUNT(*) FROM events e WHERE e.ts > ? AND e.ip IN (SELECT ip FROM hit) AND (e.action IN ('verified','pass') OR (COALESCE(e.suspicious,0)=0 AND e.origin_contacted=1 AND e.status < 400))) AS legit`,
     since, p.host, p.value, since);
-  return { matched:Number(row?.matched) || 0, legit:Number(row?.legit) || 0 };
+  return { matched:Number(row?.matched) || 0, legit:Number(row?.legit) || 0, leaked:Number(row?.leaked) || 0 };
 }
 // JEV AI is a required independent safety check for every proposed live rule. The input is
 // deliberately aggregate and redacted: it can reject unsafe ideas, not invent new targets.
@@ -2219,13 +2244,15 @@ async function reviewPolicyWithJevAI(env, policy, replay, investigation) {
 }
 async function proposePolicies(env, investigations, now) {
   const candidates = investigations.filter(i => i.risk >= 50 && i.confidence >= 40).slice(0, 5);
+  const decoyHosts = await trapHosts(env).catch(() => new Set());
   let replays = 0; // Each replay scans the event log, so one run does a bounded amount.
   for (const inv of candidates) {
     const evidence = await itAll(env, "SELECT kind,value,hits FROM tm_indicators WHERE campaign_id=? AND kind IN ('ip','path') AND expires_at > ? ORDER BY hits DESC LIMIT 20", inv.id, now);
     const hosts = (await itAll(env, "SELECT DISTINCT host FROM tm_stages WHERE campaign_id=?", inv.id)).map(r => r.host).slice(0, 4);
     const exploit = /possible exploit|traversal attempt/.test(inv.facts);
     for (const host of hosts) for (const e of evidence.slice(0, 8)) {
-      if (e.hits < 5 || replays >= 20) continue;
+      // Decoy hosts serve nothing real, so a rule there protects nothing.
+      if (e.hits < 5 || replays >= 20 || decoyHosts.has(String(host).toLowerCase())) continue;
       if (e.kind === "ip") {
         if (!isPublicLookupIp(e.value) || await env.INTEL.get("owner:" + e.value) || (await getOverride(env, e.value))?.action === "allow") continue;
       } else if (!policyPathAllowed(e.value) || (await itAll(env, "SELECT 1 FROM it_endpoints WHERE host=? AND LOWER(path)=? LIMIT 1", host, e.value)).length) continue;
@@ -2236,6 +2263,12 @@ async function proposePolicies(env, investigations, now) {
       replays++;
       const result = await replayPolicy(env, { host, kind:e.kind, value:e.value }, now - 7 * IT_DAY);
       if (!result.matched) continue;
+      // Every matching request was already stopped: a rule would add nothing and the review would be wasted.
+      if (!result.leaked && !result.legit) {
+        await env.DB.prepare("INSERT OR REPLACE INTO it_policies (id,campaign_id,host,kind,value,action,state,created,changed,checked,expires,matched,legit,shadow_hits,reason,ai_review,ai_reviewed_at,ai_review_detail) VALUES (?,?,?,?,?,?,'rejected',?,?,?,0,?,0,0,'already stopped by the gateway','not-needed',0,'Every matching request was already blocked')")
+          .bind(id, inv.id, host, e.kind, e.value, action, now, now, now, result.matched).run();
+        continue;
+      }
       const replayPassed = result.legit === 0 && result.matched >= 5;
       const review = replayPassed ? await reviewPolicyWithJevAI(env, { host, kind:e.kind, value:e.value, action }, result, inv) : { approved:false, status:"not-needed", detail:"Replay did not qualify for review" };
       const passed = replayPassed && review.approved;
@@ -2503,7 +2536,7 @@ function intelligencePanel() {
   const level = (n) => n >= 70 ? "high" : n >= 40 ? "medium" : n > 0 ? "low" : "none";
   const goals = { "credential or secret theft":"Stealing passwords or secret files", "account access":"Breaking into accounts", "finding exploitable software":"Finding software with weak spots", "reconnaissance":"Looking around" };
   const tried = { "secret-file probe":"looked for secret files", "login probing":"tried login pages", "software probing":"looked for known software", "traversal attempt":"tried to reach private files", "possible exploit":"sent a possible attack", "path scanning":"tried many addresses on the site", "trap interaction":"fell into a trap", "unusual method":"used an odd request type" };
-  const reasons = { "historical replay found no legitimate traffic":"passed testing", "replay and JEV AI review passed":"passed replay and JEV AI review", "replay matched sources with legitimate traffic":"would have hit normal visitors", "too little history":"not enough history to test", "JEV AI did not approve rule":"JEV AI did not approve it", "legitimate traffic matched":"hit a normal visitor", "passed replay and shadow testing":"passed testing and practice", "activated by operator":"turned on by you", "activated by operator after JEV AI review":"turned on by you after JEV AI review", "stopped by operator":"removed by you", "time limit reached":"time ran out" };
+  const reasons = { "historical replay found no legitimate traffic":"passed testing", "replay and JEV AI review passed":"passed replay and JEV AI review", "replay matched sources with legitimate traffic":"would have hit normal visitors", "too little history":"not enough history to test", "already stopped by the gateway":"already stopped, no rule needed", "JEV AI did not approve rule":"JEV AI did not approve it", "legitimate traffic matched":"hit a normal visitor", "passed replay and shadow testing":"passed testing and practice", "activated by operator":"turned on by you", "activated by operator after JEV AI review":"turned on by you after JEV AI review", "stopped by operator":"removed by you", "time limit reached":"time ran out" };
   const describe = (f) => { const d = f.detail;
     if (f.kind === "distributed") return d.sources + " addresses all tried " + d.path;
     if (f.kind === "low-and-slow") return d.ip + " made " + d.requests + " tries spread over " + d.activeHours + " hours";
@@ -4840,7 +4873,7 @@ const gateway = {
   },
 };
 export default gateway;
-export { overnightMode, allowedCountrySet, localHour, score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, jevCheck, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
+export { acceptableSummary, overnightMode, allowedCountrySet, localHour, score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, jevCheck, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }

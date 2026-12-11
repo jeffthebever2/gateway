@@ -165,9 +165,9 @@ Runs on the 30-minute schedule after threat memory, outside request handling. Ta
 | --- | --- |
 | Baselines | Hourly per-host counts, median/MAD anomaly score after 48 clean hours, separate exploit score. Anomalous hours are excluded from later baselines. |
 | Patterns | Distributed, low-and-slow, probe-then-attack sequences, suspicious requests that got an origin success, unexpected methods. |
-| AI | Campaign summaries try OpenRouter (free models only), Groq and Google with the keys stored on the `default` AI Gateway, then Workers AI, then recorded facts. Protection → Technical details has a key check that tries each configured key. Only categories, counts and technology names are sent. |
-| Hunting | Campaign objective, heuristic risk and confidence, reinvestigation only on material change, optional text alerts. |
-| Defenses | Temporary per-host rate limit or block of one address or path, replayed against 7 days of events, then shadow. |
+| AI | Campaign summaries try OpenRouter (free models only), Groq and Google with the keys stored on the `default` AI Gateway, then Workers AI, then recorded facts. Protection → Technical details has a key check that tries each configured key. Only categories, counts and technology names are sent. The model writes the plain-English meaning only; answers with numbers, claimed intent or claimed installed software are discarded and the next provider is tried. Exact counts are appended from current data every run. |
+| Hunting | Campaign objective, heuristic risk and confidence, reinvestigation only on material change, optional text alerts. Activity that reached no real app is capped below the alert line (45 when it only touched decoy hosts, 65 otherwise), so blocked scans never send a text. |
+| Defenses | Temporary per-host rate limit or block of one address or path, replayed against 7 days of events, then shadow. No rule is proposed for decoy hosts, or for traffic the gateway already blocked every time (recorded as "already stopped", with no AI review spent). |
 | Intelligence | Observed endpoints, CISA KEV and EPSS for technologies the operator lists. |
 | Learning | Operator labels, false positive/negative counts, a small logistic model (advisory only) with rollback. |
 
