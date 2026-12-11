@@ -55,7 +55,7 @@ block page, the Access issuer and audience, Turnstile site keys). Secrets are se
 
 | Secret | Used for |
 | --- | --- |
-| `OPERATOR_EMAIL` | The one Access identity allowed to change settings from the dashboard. Unset = read-only for everyone |
+| `OPERATOR_EMAIL` | The one Access identity allowed to change settings from the dashboard, and the identity whose signed Access session skips visitor scoring on the protected apps. Unset = read-only for everyone and no operator pass |
 | `COOKIE_SECRET` | Signs the clearance, device and human cookies |
 | `TURNSTILE_SECRET`, `TURNSTILE_INVISIBLE_SECRET` | Turnstile verification |
 | `CF_API_TOKEN` | Read-only Cloudflare analytics for the dashboard and learning |
@@ -119,6 +119,23 @@ Such an adapter must derive client identity from its trusted socket or authentic
 client-IP headers, and create runtime metadata itself. Copying caller-supplied headers into a synthetic trusted request
 is unsafe. There is no HTTP-header development bypass. Same-zone Worker scripts remain inside the operator-controlled
 trust boundary; cross-zone service callers need an explicit authenticated integration.
+
+## Operator, country and overnight rules
+
+- **Operator session.** A request carrying a valid Cloudflare Access token (RS256, signed by the team issuer, not
+  expired) whose email is `OPERATOR_EMAIL` goes straight to the origin without scoring, body inspection or the
+  country rule. Any Access app audience counts. Trap hosts and manual block overrides still apply. A verified
+  session also marks the address as the operator's and lifts an automatic block on it, and automatic blocks are
+  never learned for an operator address. Before this, the gateway blocked the operator's own editor, websocket and
+  upload traffic as "unverified non-navigation" requests and then spread an automatic block across every site.
+- **US-only.** Normal hosts serve only visitors whose Cloudflare country is in `cfg.allowCountries` (default `US`).
+  Trap hosts stay open to everyone, and certificate validation is exempt. Set `cfg.countryPolicy` to `"off"` to
+  disable it. Country blocks are logged as policy blocks, so clean foreign visitors do not trigger attack mode.
+- **VPN, proxy and Tor.** A hit on an anonymizer feed adds 25 threat points (enough for a check on its own), and a
+  browser on a datacenter network adds 15 automation points on page views.
+- **Overnight strict mode.** From 00:00 to 07:00 operator time, visitors without clearance are handled at attack
+  mode level 0: anything worth a check is blocked and borderline page views are checked. `cfg.night` takes
+  `{ "off": true }` or whole-hour `start` and `end` values.
 
 ## Behaviour on failure
 
