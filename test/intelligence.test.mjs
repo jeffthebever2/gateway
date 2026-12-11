@@ -126,7 +126,7 @@ test('settings default to safe values', () => {
 
 test('policy lifecycle: propose, shadow, activate, enforce scope, roll back, kill switch', async () => {
   const { env:base, add, one } = d1(); const { RATE } = limiter(), env = jevRuleReviewEnv(base, RATE);
-  for (let i = 0; i < 30; i++) add(now - 2 * HOUR + i, '45.83.64.10', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
+  for (let i = 0; i < 30; i++) add(now - 2 * HOUR + i, '45.83.64.10', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5], { action:'challenge' });
   await updateThreatMemory(env, now);
   assert.deepEqual((await runIntelligence(env, now)).failed, []);
   assert.equal(one('SELECT COUNT(*) AS n FROM it_policies').n, 0, 'nothing is proposed while mode is off');
@@ -173,7 +173,7 @@ test('replay rejects a source that also has legitimate traffic', async () => {
 
 test('JEV AI review is mandatory and can only veto a proposed enforcement rule', async () => {
   const { env, add, one } = d1();
-  for (let i = 0; i < 30; i++) add(now - HOUR + i, '45.83.64.55', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5]);
+  for (let i = 0; i < 30; i++) add(now - HOUR + i, '45.83.64.55', 'GET /' + ['.env', '.git/config', 'vendor/phpunit/x', 'wp-admin', 'a/../etc/passwd'][i % 5], { action:'challenge' });
   await updateThreatMemory(env, now);
   await intelligenceAction(env, { op:'settings', settings:{ adaptiveMode:'enforce' } }, now);
   await runIntelligence(env, now);
