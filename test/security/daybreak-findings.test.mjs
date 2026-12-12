@@ -295,3 +295,24 @@ test('#3 a large firewall-list backlog moves within its budget each run instead 
     assert(r.delta.additions>0&&r.delta.removals>0);
   } finally { globalThis.fetch=orig; }
 });
+
+test('#3 a new broad range waits for review but does not freeze the rest of the firewall list',async()=>{
+  const now=Date.now();
+  const kv=store({status:JSON.stringify({spamhaus_drop:{ok:true,fetchedAt:now},feodo:{ok:true,fetchedAt:now},threatfox:{ok:true,fetchedAt:now}})});
+  const feed=(ranges)=>{const a=new Uint32Array(ranges.length*2);ranges.forEach(([lo,hi],i)=>{a[i*2]=lo;a[i*2+1]=hi;});return a.buffer;};
+  const live=[];for(let i=0;i<500;i++)live.push({ip:'11.0.'+(i>>8)+'.'+(i&255),comment:'feed: threatfox'});
+  const fresh=[];for(let i=0;i<500;i++)fresh.push([0x0c000000+i,0x0c000000+i]);
+  const wide=[0x0e000000,0x0e00ffff]; // a /16 from the hijacked-network list
+  kv.data.set('feed:spamhaus_drop',feed([wide]));kv.data.set('feed:feodo',feed([[0x0d000002,0x0d000002]]));kv.data.set('feed:threatfox',feed(fresh));
+  const first=await (async()=>{const puts=[];const orig=globalThis.fetch;
+    globalThis.fetch=async(u,init={})=>{if(init.method==='PUT'){puts.push(JSON.parse(init.body));return Response.json({success:true,result:{operation_id:'op'}});}
+      return Response.json({success:true,result:live,result_info:{cursors:{}}});};
+    try{ await worker.syncWafList({CF_OPS_TOKEN:'t',WAF_LIST_ID:'l',INTEL:kv}); kv.data.delete('waf_sync');
+      const r=await worker.syncWafList({CF_OPS_TOKEN:'t',WAF_LIST_ID:'l',INTEL:kv}); return {r,puts}; } finally { globalThis.fetch=orig; }})();
+  const {r,puts}=first;
+  assert.equal(r.state,'submitted','second run moves: '+JSON.stringify(r.delta));
+  assert.equal(r.delta.budgeted,true);assert.equal(r.delta.wideAdds,0);assert.equal(r.delta.heldWide,1);
+  assert(r.delta.additions>0&&r.delta.removals>0);
+  const sent=puts.at(-1).map(x=>x.ip);
+  assert(!sent.some(ip=>/^14\.0\.0\.0\/16$/.test(ip)),'the broad range is not sent');
+});

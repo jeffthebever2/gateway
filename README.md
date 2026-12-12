@@ -174,7 +174,10 @@ trust boundary; cross-zone service callers need an explicit authenticated integr
 - **Firewall list sync** (`WAF_LIST_ID`) only changes the Cloudflare list when the feeds are fresh, the change is
   within its budget and adds no broad range. A feed address is added only after two consecutive runs propose it and
   removed only after two consecutive runs drop it. A backlog larger than the per-run budget is worked off within the
-  budget each run. Before each change, the previous list is saved in KV `waf_sync:rollback` (see the runbook).
+  budget each run. A new broad range (wider than IPv4 /24 or IPv6 /64, for example a Spamhaus DROP network) is never
+  added automatically: it waits for review and the dashboard health line counts it, while the rest of the list keeps
+  moving. The gateway itself still scores those ranges from the feed. Before each change, the previous list is saved
+  in KV `waf_sync:rollback` (see the runbook).
   ThreatFox is fetched for the last two days of indicators, which keeps the download inside its size limit.
 - **Feed shrinkage.** A feed that suddenly loses more than 60% of its addresses (85% for lists that swing a lot) is
   held and its last good copy is used, for up to four runs (two hours). If the smaller list keeps coming back, it is
