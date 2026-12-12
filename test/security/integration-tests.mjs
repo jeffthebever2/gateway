@@ -410,7 +410,7 @@ try {
     const mod = await loadModule({ renderAuth: true }), f = fixture();
     const response = await mod.dashboard(request('https://dashboard.example/classic'), f.env, f.ctx);
     assert.equal(response.status, 200); const html = await response.text();
-    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter(m => !/\bsrc=/.test(m[1]) && !/application\/ld\+json|application\/json/.test(m[1]));
+    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\b[^>]*>/gi)].filter(m => !/\bsrc=/.test(m[1]) && !/application\/ld\+json|application\/json/.test(m[1]));
     assert.ok(scripts.length > 0, 'Rendered dashboard should contain scripts');
     scripts.forEach((m, i) => new vm.Script(m[2], { filename: 'rendered-dashboard-script-' + i + '.js' }));
     await f.drain(); return { scriptsChecked: scripts.length, bytes: html.length, scope: 'fallback dashboard and generated widgets; no browser DOM execution' };
@@ -427,7 +427,7 @@ try {
     const mod = await loadModule({ renderAuth: true }), f = fixture({ values });
     const response = await mod.dashboard(request('https://dashboard.example/'), f.env, f.ctx);
     assert.equal(response.status, 200); const html = await response.text();
-    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter(m => !/\bsrc=/.test(m[1]) && !/application\/ld\+json|application\/json/.test(m[1]));
+    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\b[^>]*>/gi)].filter(m => !/\bsrc=/.test(m[1]) && !/application\/ld\+json|application\/json/.test(m[1]));
     assert.ok(scripts.length >= 3, 'Default dashboard plus overlay and widgets should render');
     scripts.forEach((m, i) => new vm.Script(m[2], { filename: 'default-dashboard-script-' + i + '.js' }));
     await fs.writeFile(path.join(tempDir, 'rendered-default-dashboard.html'), html);

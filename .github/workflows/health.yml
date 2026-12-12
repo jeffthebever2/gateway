@@ -4,13 +4,17 @@ name: Health
 on:
   schedule: [{ cron: "17 * * * *" }]
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   heartbeat:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Read heartbeat
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          # A KV-read-only token is used when it exists, so the hourly check never needs the deploy token.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_HEALTH_READ_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
           ACCOUNT_ID: a0c01e7692d33cb4602f72fd4f974c5a
           KV_ID: 9458ec5cb7c84b25b52c1adbb15dcc6d
         run: |

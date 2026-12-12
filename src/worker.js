@@ -677,7 +677,8 @@ function requestEvidence(url, method) {
   const paths = inspectionVariants(rawPath).map((path) => path.replace(/\\/g, "/").replace(/\/{2,}/g, "/"));
   // App files served from a dot folder are not reconnaissance. Query inspection, method checks and scoring still apply.
   const dotAsset = isDotFolderAsset(paths, rawPath, method);
-  const probe = !dotAsset && paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
+  const authCallback = method === "POST" && rawPath === "/api/auth/callback/credentials";
+  const probe = !dotAsset && !authCallback && paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
   const suspiciousText = [...paths, ...inspectionVariants(rawQuery)].some((value) => EXPLOIT_RE.test(value) || EXPLOIT_RE2.test(value));
   return {
     probe, suspiciousText, abnormalMethod, urlTooLong: false,
@@ -1233,7 +1234,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v9";
+const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v10";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
@@ -1371,12 +1372,6 @@ function rangeToCidrs(start, end) {
     start += 2 ** (32 - size);
   }
   return out;
-}
-function v6Net64(ip) {
-  const w = ipv6Words(ip);
-  if (!w) return null;
-  const g = [w[0] >>> 16, w[0] & 0xffff, w[1] >>> 16, w[1] & 0xffff].map((x) => x.toString(16));
-  return g.join(":") + "::/64";
 }
 function listGuardKey(raw) {
   const s = String(raw || "").trim().toLowerCase(), [ip,bits] = s.split("/");
@@ -2653,7 +2648,7 @@ function intelligencePanel() {
     else for (const [key, label] of [["critical","Serious attacks"],["emerging","New activity"],["dashboard","Dashboard explanations"],["reserve","Saved for emergencies"]])
       bar(budget, label, num(u.used[key]) + " / " + num(d.ai.budget[key]), 100 * u.used[key] / d.ai.budget[key], "var(--cy)");
     const providers = actions(ai.p); providers.style.marginTop = "14px";
-    for (const [name, label, set] of [["openrouter","OpenRouter"],["groq","Groq"],["google-ai-studio","Google"],["workers-ai","Workers AI"]]) {
+    for (const [name, label] of [["openrouter","OpenRouter"],["groq","Groq"],["google-ai-studio","Google"],["workers-ai","Workers AI"]]) {
       const health = u && u.providers[name];
       const state = !health || health.lastOk === null ? ["c"," not used today"] : health.lastOk ? ["a"," working"] : ["b"," failing"];
       pill(providers, state[0], label + state[1]);
@@ -2957,7 +2952,7 @@ function render(d){
  var counts={all:d.recent.length};d.recent.forEach(function(r){counts[r.action]=(counts[r.action]||0)+1});
  document.getElementById("chips").innerHTML=["all","allow","pass","challenge","verified","block","decoy","error","rate-limit","reject","legacy-allow"].filter(function(k){return k==="all"||counts[k]}).map(function(k){return '<button data-f="'+k+'" aria-pressed="'+(filter===k)+'">'+(k==="all"?"All":LBL[k])+' '+(counts[k]||0)+'</button>'}).join("");
  var rows=d.recent.filter(function(r){return filter==="all"||r.action===filter});
- document.getElementById("tRecent").innerHTML='<tr><th>When</th><th>Decision</th><th>Score</th><th>T/A/B/C</th><th>IP</th><th>Country</th><th>Network</th><th>Request</th><th>Signals</th></tr>'+(rows.length?rows.map(function(r){return '<tr><td style="white-space:nowrap">'+ago(r.ts)+'</td><td><span class="pill p-'+r.action+'">'+(LBL[r.action]||r.action)+'</span></td><td class="mono">'+r.score+'</td><td class="mono">'+(r.threat_score||0)+'/'+(r.automation_score||0)+'/'+(r.behavior_score||0)+'/'+(r.confidence||0)+'</td><td class="mono"><button class="iplink" data-ip="'+esc(r.ip)+'">'+esc(r.ip)+'</button></td><td><td>'+esc(r.country)+'</td><td class="trunc" style="max-width:180px">'+esc(r.asorg)+'</td><td class="mono trunc">'+esc(r.host+r.path)+'</td><td class="muted trunc">'+esc(r.action==="legacy-allow"?"Earlier allowed · origin unknown"+(r.reasons?" · "+r.reasons:""):r.reasons||"—")+'</td></tr>'}).join(""):'<tr><td colspan="8" class="empty">No requests yet.</td></tr>');
+ document.getElementById("tRecent").innerHTML='<tr><th>When</th><th>Decision</th><th>Score</th><th>T/A/B/C</th><th>IP</th><th>Country</th><th>Network</th><th>Request</th><th>Signals</th></tr>'+(rows.length?rows.map(function(r){return '<tr><td style="white-space:nowrap">'+ago(r.ts)+'</td><td><span class="pill p-'+r.action+'">'+(LBL[r.action]||r.action)+'</span></td><td class="mono">'+r.score+'</td><td class="mono">'+(r.threat_score||0)+'/'+(r.automation_score||0)+'/'+(r.behavior_score||0)+'/'+(r.confidence||0)+'</td><td class="mono"><button class="iplink" data-ip="'+esc(r.ip)+'">'+esc(r.ip)+'</button></td><td>'+esc(r.country)+'</td><td class="trunc" style="max-width:180px">'+esc(r.asorg)+'</td><td class="mono trunc">'+esc(r.host+r.path)+'</td><td class="muted trunc">'+esc(r.action==="legacy-allow"?"Earlier allowed · origin unknown"+(r.reasons?" · "+r.reasons:""):r.reasons||"—")+'</td></tr>'}).join(""):'<tr><td colspan="9" class="empty">No requests yet.</td></tr>');
  var ws=d.wafSync;var wafTxt=ws?(" · WAF list: "+fmt(ws.items)+" IPs/ranges ("+fmt(ws.offenders)+" repeat offenders)"+(ws.ok===false?" · sync error":"")+" · synced "+ago(ws.at)):"";var lnTxt=d.learn?(fmt(d.learn.badNets)+" bad networks · "+fmt(d.learn.asnRep)+" network reputations · "+fmt(d.learn.badIps)+" learned IPs · "):"";var srcTxt=d.source?" · stats: "+(String(d.source).indexOf("analytics")===0?"Analytics Engine":"D1"):"";
  if(d.meta&&d.meta.segments){document.getElementById("idxmeta").textContent=(wafTxt?wafTxt.slice(3)+" · ":"")+lnTxt+"Polled every 30 minutes · "+fmt(d.meta.segments)+" merged IPv4 ranges · "+fmt(d.meta.ipv6Ranges||0)+" IPv6 ranges · rebuilt "+ago(d.meta.builtAt)}
  document.getElementById("upd").textContent="Updated "+new Date().toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
@@ -3040,7 +3035,7 @@ const DASH_UI_FOLLOWUP_OVERLAY_FIXES = [["g=t.ip,v=+e.hits||0,","g=t.ip,v=l.leng
 /* Keep historical allowed decisions separate from recorded current outcomes. */
 const DASH_ALLOWED_ORIGIN_MAIN_FIXES = [["ser={allow:[],pass:[],challenge:[],block:[],verified:[],decoy:[],error:[],\"rate-limit\":[],reject:[]}","ser={allow:[],pass:[],challenge:[],block:[],verified:[],decoy:[],error:[],\"rate-limit\":[],reject:[],\"legacy-allow\":[]}"],["+(l.reject||0),u=","+(l.reject||0)+(l[\"legacy-allow\"]||0),u="],["e.ser.reject[a]}","e.ser.reject[a]+e.ser[\"legacy-allow\"][a]}"],["\"Decoys and errors counted separately\"","d(l[\"legacy-allow\"]||0)+\" earlier allowed · origin unknown\""],["rejected:l.reject||0}}","rejected:l.reject||0,legacy:l[\"legacy-allow\"]||0}}"],["function M(t){","function M(t){if(t.action===\"legacy-allow\"){var prior=M(Object.assign({},t,{action:t.recorded_action===\"pass\"?\"pass\":\"allow\"}));return(prior!==\"Allowed by gateway policy\"?prior+\" · \":\"\")+\"Earlier allowed · origin unknown\"+(t.reasons?\" · \"+String(t.reasons):\"\");}"],["\"Normal page visit\"","\"Allowed by gateway policy\""],["u:\"Other outcome\"};","u:\"Other outcome\",h:\"Earlier allowed\"};"],["reject:\"j\"})[o=t.action]","reject:\"j\",\"legacy-allow\":\"h\"})[o=t.action]"],[".pill.u{background:#ffffff10;color:var(--mu)}",".pill.u{background:#ffffff10;color:var(--mu)}.pill.h{background:#94a3b820;color:#94a3b8}"],["e.ser.reject[t]}","e.ser.reject[t]+e.ser[\"legacy-allow\"][t]}"],["[e.ser.reject[t],\"#da8e9b\"]]","[e.ser.reject[t],\"#da8e9b\"],[e.ser[\"legacy-allow\"][t],\"#94a3b8\"]]"],["\"\\nRejected: \"+d(s[6][0])","\"\\nRejected: \"+d(s[6][0])+\"\\nEarlier allowed (origin unknown): \"+d(s[7][0])"],["l=[t.blk,t.chl,t.good,t.decoy,t.error,t.limited,t.rejected],p=[a,n,r,\"#b79bea\",\"#e7a66e\",\"#e5c355\",\"#da8e9b\"]","l=[t.blk,t.chl,t.good,t.decoy,t.error,t.limited,t.rejected,t.legacy],p=[a,n,r,\"#b79bea\",\"#e7a66e\",\"#e5c355\",\"#da8e9b\",\"#94a3b8\"]"],["[\"Rejected\",t.rejected,\"#da8e9b\"]]","[\"Rejected\",t.rejected,\"#da8e9b\"],[\"Earlier allowed\",t.legacy,\"#94a3b8\"]]"],["s(\"rsub\").textContent=\"All \"+d(t.tot)+\" checked requests\"","s(\"rsub\").textContent=\"All \"+d(t.tot)+\" checked requests\"+(t.legacy?\" · \"+d(t.legacy)+\" earlier allowed: origin unknown\":\"\")"],["<span><span class=\"dot\" style=\"background:#da8e9b\"></span>Rejected</span>","<span><span class=\"dot\" style=\"background:#da8e9b\"></span>Rejected</span><span title=\"Historical allowed decisions: origin contact was not recorded\"><span class=\"dot\" style=\"background:#94a3b8\"></span>Earlier allowed · origin unknown</span>"]];
 const DASH_ALLOWED_ORIGIN_OVERLAY_FIXES = [["function h(t){","function h(t){if(t.action===\"legacy-allow\"){var prior=h(Object.assign({},t,{action:t.recorded_action===\"pass\"?\"pass\":\"allow\"}));return(prior!==\"Allowed by gateway policy\"?prior+\" · \":\"\")+\"Earlier allowed · origin unknown\"+(t.reasons?\" · \"+String(t.reasons):\"\");}"],["\"Normal page visit\"","\"Allowed by gateway policy\""],["flag:\"Operator flag\"})","flag:\"Operator flag\",\"legacy-allow\":\"Earlier allowed\"})"],["var e=k(t[2]);return","var e=k(t[2]),outcomeColor=t[1]===\"Earlier allowed\"?\"#94a3b8\":e;return"],["<span class=\"pill\" style=\"color:'+e+\";background:color-mix(in oklch,\"+e+' 15%,transparent);border-color:transparent\">","<span class=\"pill\" style=\"color:'+outcomeColor+\";background:color-mix(in oklch,\"+outcomeColor+' 15%,transparent);border-color:transparent\">"]];
-function patchDashboardAccuracy(html,overlay){function section(start,end,newSource){var a=html.indexOf(start),b=a<0?-1:html.indexOf(end,a+start.length);if(a<0||b<0)throw new Error("Dashboard accuracy anchor missing: "+start);html=html.slice(0,a)+newSource+html.slice(b)}if(overlay){section("function h(t){","function f(t){","function h(t){var action=String(t.action||\"\"),status={block:\"Blocked\",challenge:\"Challenged\",allow:\"Allowed\",pass:\"Allowed\",verified:\"Verified\",reject:\"Rejected\",decoy:\"Decoy served\",error:\"Gateway error\",\"rate-limit\":\"Rate limited\",\"legacy-allow\":\"Historical allowed\"}[action]||\"Unknown\";var why=String(t.reasons||\"\").split(\", \").filter(Boolean).map(function(v){v=v.replace(/\\s+[+-]\\d+$/,\"\");if(v===\"existing temporary security block\")return \"Existing temporary IP block\";if(v===\"client identity unavailable\"||v===\"shared-worker-client-identity\")return \"Client identity unavailable\";if(/^tripwire:/i.test(v))return \"Robots.txt tripwire path\";if(/^trap host:/i.test(v))return \"Trap hostname request\";if(/^auto-learned block/i.test(v))return \"Previously auto-blocked IP\";if(/^campaign network:/i.test(v))return \"Attack-linked network\";if(/^campaign TLS fingerprint:/i.test(v))return \"TLS fingerprint linked to attacking IPs\";if(/^request inspection:/i.test(v))return \"Unsafe request content or method\";if(/^feed:/i.test(v))return \"Threat list: \"+v.slice(5).replace(/_/g,\" \");if(/^automation:/i.test(v))return \"Automation: \"+v.slice(11);if(/^behavior:/i.test(v))return \"Behavior: \"+v.slice(9);if(/^threat:/i.test(v))return \"Threat: \"+v.slice(7);return v});return status+(why.length?\" · \"+why.slice(0,3).join(\" · \")+(why.length>3?\" · +\"+(why.length-3)+\" more signals\":\"\"):\" · no detailed reason recorded\")}");if(!html.includes('["Blocked / challenged",M+S]')||!html.includes('["Minutes covered",Math.round(T/60)]'))throw new Error("IP metrics missing");html=html.replace('["Blocked / challenged",M+S]','["Blocked · recent",M]').replace('["Minutes covered",Math.round(T/60)]','["Challenged · recent",S]');if(!html.includes('["Result",w?A(w.action)'))throw new Error("IP result missing");if(html.includes("return{ip:g,breakdown:t.breakdown"))html=html.replace("return{ip:g,breakdown:t.breakdown","return{ip:g,lastDecision:w?w.action:null,breakdown:t.breakdown");else if(html.includes("return{ip:g,ver:"))html=html.replace("return{ip:g,ver:","return{ip:g,lastDecision:w?w.action:null,ver:");else throw new Error("IP response missing");html=html.split('t.score>=70?"✕":"✓"').join('(t.lastDecision==="block"?"✕":t.lastDecision==="challenge"?"?":t.lastDecision==="allow"||t.lastDecision==="pass"?"✓":"–")');html=html.replace("'+t.verdict+'","'+(t.lastDecision?A(t.lastDecision)+' · '+t.verdict:t.verdict)+'");}else{section("function M(t){","var S={b:","function M(t){var action=String(t.action||\"\"),status={block:\"Blocked\",challenge:\"Challenged\",allow:\"Allowed\",pass:\"Allowed\",verified:\"Verified\",reject:\"Rejected\",decoy:\"Decoy served\",error:\"Gateway error\",\"rate-limit\":\"Rate limited\",\"legacy-allow\":\"Historical allowed\"}[action]||\"Unknown\";var why=String(t.reasons||\"\").split(\", \").filter(Boolean).map(function(v){v=v.replace(/\\s+[+-]\\d+$/,\"\");if(v===\"existing temporary security block\")return \"Existing temporary IP block\";if(v===\"client identity unavailable\"||v===\"shared-worker-client-identity\")return \"Client identity unavailable\";if(/^tripwire:/i.test(v))return \"Robots.txt tripwire path\";if(/^trap host:/i.test(v))return \"Trap hostname request\";if(/^auto-learned block/i.test(v))return \"Previously auto-blocked IP\";if(/^campaign network:/i.test(v))return \"Attack-linked network\";if(/^campaign TLS fingerprint:/i.test(v))return \"TLS fingerprint linked to attacking IPs\";if(/^request inspection:/i.test(v))return \"Unsafe request content or method\";if(/^feed:/i.test(v))return \"Threat list: \"+v.slice(5).replace(/_/g,\" \");if(/^automation:/i.test(v))return \"Automation: \"+v.slice(11);if(/^behavior:/i.test(v))return \"Behavior: \"+v.slice(9);if(/^threat:/i.test(v))return \"Threat: \"+v.slice(7);return v});return status+(why.length?\" · \"+why.slice(0,3).join(\" · \")+(why.length>3?\" · +\"+(why.length-3)+\" more signals\":\"\"):\" · no detailed reason recorded\")}");section("function N(t){","function R(t,e,a,n){","function N(t){var e=d3.select(\"#score\");e.selectAll(\"*\").remove();var w=e.node().clientWidth||410,h=230,L=40,R=8,T=35,B=34,f={},bins=[-10,0,10,20,30,40,50,60,70,80,90];e.attr(\"viewBox\",\"0 0 \"+w+\" \"+h).attr(\"aria-label\",\"Threat scores with early stops separated\");(t.hist||[]).forEach(function(v){var b=+v.b,n=+v.n;if(Number.isFinite(b)&&Number.isFinite(n)){b=b<0||b===100?-10:Math.min(90,Math.floor(b/10)*10);f[b]=(f[b]||0)+n}});var vals=bins.map(function(v){return f[v]||0}),mx=Math.max(4,d3.max(vals)||0),x=d3.scaleBand(d3.range(11),[L,w-R]).padding(.22),y=d3.scaleLinear([0,mx],[h-B,T]).nice(),cut=function(q){q=Math.max(0,Math.min(99.9,q));return x(1+Math.floor(q/10))+(q%10)/10*x.step()},p25=cut(25),p70=cut(70);[[x(0),x.bandwidth(),\"#94a3b8\"],[x(1),p25-x(1),r],[p25,p70-p25,n],[p70,x(10)+x.bandwidth()-p70,a]].forEach(function(q){e.append(\"rect\").attr(\"x\",q[0]).attr(\"y\",T).attr(\"width\",Math.max(0,q[1])).attr(\"height\",h-B-T).attr(\"fill\",q[2]).attr(\"opacity\",.06)});e.append(\"g\").attr(\"class\",\"axis\").attr(\"transform\",\"translate(\"+L+\",0)\").call(d3.axisLeft(y).ticks(3).tickSize(-(w-L-R)).tickPadding(6).tickFormat(d3.format(\"~s\"))).select(\".domain\").remove();e.selectAll(\".scorebar\").data(vals).enter().append(\"rect\").attr(\"class\",\"scorebar\").attr(\"x\",function(v,j){return x(j)}).attr(\"width\",x.bandwidth()).attr(\"y\",function(v){return y(v)}).attr(\"height\",function(v){return Math.max(2,y(0)-y(v))}).attr(\"rx\",3).attr(\"fill\",function(v,j){return j===0?\"#94a3b8\":bins[j]>=70?a:bins[j]>=20?n:r}).attr(\"opacity\",function(v){return v?1:.2}).append(\"title\").text(function(v,j){return j===0?\"Not scored: \"+d(v)+\" early stops\":\"Score \"+bins[j]+\"–\"+(bins[j]===90?100:bins[j]+9)+\": \"+d(v)+\" requests; action is displayed separately\"});e.append(\"g\").attr(\"class\",\"axis\").attr(\"transform\",\"translate(0,\"+(h-B)+\")\").call(d3.axisBottom(x).tickValues([0,1,3,5,7,9]).tickFormat(function(j){return j===0?\"N/S\":String(bins[j])}).tickSize(0).tickPadding(7)).select(\".domain\").remove();[[p25,n,\"25\"],[p70,a,\"70\"]].forEach(function(q){e.append(\"line\").attr(\"x1\",q[0]).attr(\"x2\",q[0]).attr(\"y1\",T-10).attr(\"y2\",h-B).attr(\"stroke\",q[1]).attr(\"stroke-dasharray\",\"3 3\");e.append(\"text\").attr(\"x\",q[0]+3).attr(\"y\",T-15).attr(\"fill\",q[1]).attr(\"font-size\",10).text(q[2])});e.append(\"text\").attr(\"x\",x(0)+x.bandwidth()/2).attr(\"y\",T-15).attr(\"text-anchor\",\"middle\").attr(\"fill\",\"#94a3b8\").attr(\"font-size\",10).text(\"N/S\");var hi=d3.maxIndex(vals);if(vals[hi]>0)e.append(\"text\").attr(\"x\",x(hi)+x.bandwidth()/2).attr(\"y\",y(vals[hi])-5).attr(\"text-anchor\",\"middle\").attr(\"fill\",\"#fff\").attr(\"font-size\",11).text(c(vals[hi]))}");section("function H(t){","function P(t){","function H(t){var rows=(t.decisionSignals||[]).filter(function(v){return v&&+v.n>0&&v.k}).map(function(v){var raw=String(v.k),act=String(v.action||\"unknown\"),m=/^feed:(.+)/.exec(raw),label=raw;if(m){var f=x&&x.feeds&&x.feeds[m[1]];label=\"Threat list: \"+(f&&f.name?f.name:m[1].replace(/_/g,\" \"))}else if(raw===\"existing temporary security block\")label=\"Existing temporary IP block\";else if(raw===\"client identity unavailable\"||raw===\"shared-worker-client-identity\")label=\"Client identity unavailable\";else if(/^trap host:/i.test(raw))label=\"Trap hostname request\";else if(/^tripwire:/i.test(raw))label=\"Robots.txt tripwire path\";else if(/^campaign network:/i.test(raw))label=\"Attack-linked network\";else if(/^campaign TLS fingerprint:/i.test(raw))label=\"Attacker-linked TLS fingerprint\";else if(/^auto-learned block/i.test(raw))label=\"Previously auto-blocked IP\";else label=raw.replace(/^(automation|threat|behavior):/i,function(s,p){return p.toUpperCase()+\": \"});label=label.replace(/\\s+[+-]\\d+$/,\"\");var kind={block:\"Blocked\",challenge:\"Challenged\",reject:\"Rejected\",decoy:\"Decoy\",\"rate-limit\":\"Rate limited\"}[act]||act;return {l:kind+\" · \"+label,v:+v.n||0,x:\"signal matches\",c:act===\"block\"?a:act===\"challenge\"?n:i,act:act}}).sort(function(p,q){return q.v-p.v});var shown=rows.filter(function(v){return v.act===\"block\"}).slice(0,8).concat(rows.filter(function(v){return v.act===\"challenge\"}).slice(0,4),rows.filter(function(v){return v.act!==\"block\"&&v.act!==\"challenge\"}).slice(0,3)).sort(function(p,q){return q.v-p.v}).slice(0,15);R(\"signals\",shown,i,\"No recorded security-action reasons.\")}");html=html.replace("How risky were visitors?","Risk scores and early stops").replace("Threat score from 0 (safe) to 100 (dangerous)","Grey = not scored; score bands are not enforcement decisions").replace("Why requests were flagged","Why requests were blocked or challenged").replace("Most common reasons, by number of requests","Exact recorded signals grouped by actual action");var anchor='<div id="signals" style="display:grid;gap:12px"></div>';if(html.includes(anchor))html=html.replace(anchor,anchor+'<div style="font-size:11px;color:var(--dim);margin-top:8px">One request can match multiple signals.</div>');}return html.split("Asked to verify").join("Challenged")}
+function patchDashboardAccuracy(html,overlay){function section(start,end,newSource){var a=html.indexOf(start),b=a<0?-1:html.indexOf(end,a+start.length);if(a<0||b<0)throw new Error("Dashboard accuracy anchor missing: "+start);html=html.slice(0,a)+newSource+html.slice(b);}if(overlay){section("function h(t){","function f(t){","function h(t){var action=String(t.action||\"\"),status={block:\"Blocked\",challenge:\"Challenged\",allow:\"Allowed\",pass:\"Allowed\",verified:\"Verified\",reject:\"Rejected\",decoy:\"Decoy served\",error:\"Gateway error\",\"rate-limit\":\"Rate limited\",\"legacy-allow\":\"Historical allowed\"}[action]||\"Unknown\";var why=String(t.reasons||\"\").split(\", \").filter(Boolean).map(function(v){v=v.replace(/\\s+[+-]\\d+$/,\"\");if(v===\"existing temporary security block\")return \"Existing temporary IP block\";if(v===\"client identity unavailable\"||v===\"shared-worker-client-identity\")return \"Client identity unavailable\";if(/^tripwire:/i.test(v))return \"Robots.txt tripwire path\";if(/^trap host:/i.test(v))return \"Trap hostname request\";if(/^auto-learned block/i.test(v))return \"Previously auto-blocked IP\";if(/^campaign network:/i.test(v))return \"Attack-linked network\";if(/^campaign TLS fingerprint:/i.test(v))return \"TLS fingerprint linked to attacking IPs\";if(/^request inspection:/i.test(v))return \"Unsafe request content or method\";if(/^feed:/i.test(v))return \"Threat list: \"+v.slice(5).replace(/_/g,\" \");if(/^automation:/i.test(v))return \"Automation: \"+v.slice(11);if(/^behavior:/i.test(v))return \"Behavior: \"+v.slice(9);if(/^threat:/i.test(v))return \"Threat: \"+v.slice(7);return v});return status+(why.length?\" · \"+why.slice(0,3).join(\" · \")+(why.length>3?\" · +\"+(why.length-3)+\" more signals\":\"\"):\" · no detailed reason recorded\")}");if(!html.includes('["Blocked / challenged",M+S]')||!html.includes('["Minutes covered",Math.round(T/60)]'))throw new Error("IP metrics missing");html=html.replace('["Blocked / challenged",M+S]','["Blocked · recent",M]').replace('["Minutes covered",Math.round(T/60)]','["Challenged · recent",S]');if(!html.includes('["Result",w?A(w.action)'))throw new Error("IP result missing");if(html.includes("return{ip:g,breakdown:t.breakdown"))html=html.replace("return{ip:g,breakdown:t.breakdown","return{ip:g,lastDecision:w?w.action:null,breakdown:t.breakdown");else if(html.includes("return{ip:g,ver:"))html=html.replace("return{ip:g,ver:","return{ip:g,lastDecision:w?w.action:null,ver:");else throw new Error("IP response missing");html=html.split('t.score>=70?"✕":"✓"').join('(t.lastDecision==="block"?"✕":t.lastDecision==="challenge"?"?":t.lastDecision==="allow"||t.lastDecision==="pass"?"✓":"–")');html=html.replace("'+t.verdict+'","'+(t.lastDecision?A(t.lastDecision)+' · '+t.verdict:t.verdict)+'");}else{section("function M(t){","var S={b:","function M(t){var action=String(t.action||\"\"),status={block:\"Blocked\",challenge:\"Challenged\",allow:\"Allowed\",pass:\"Allowed\",verified:\"Verified\",reject:\"Rejected\",decoy:\"Decoy served\",error:\"Gateway error\",\"rate-limit\":\"Rate limited\",\"legacy-allow\":\"Historical allowed\"}[action]||\"Unknown\";var why=String(t.reasons||\"\").split(\", \").filter(Boolean).map(function(v){v=v.replace(/\\s+[+-]\\d+$/,\"\");if(v===\"existing temporary security block\")return \"Existing temporary IP block\";if(v===\"client identity unavailable\"||v===\"shared-worker-client-identity\")return \"Client identity unavailable\";if(/^tripwire:/i.test(v))return \"Robots.txt tripwire path\";if(/^trap host:/i.test(v))return \"Trap hostname request\";if(/^auto-learned block/i.test(v))return \"Previously auto-blocked IP\";if(/^campaign network:/i.test(v))return \"Attack-linked network\";if(/^campaign TLS fingerprint:/i.test(v))return \"TLS fingerprint linked to attacking IPs\";if(/^request inspection:/i.test(v))return \"Unsafe request content or method\";if(/^feed:/i.test(v))return \"Threat list: \"+v.slice(5).replace(/_/g,\" \");if(/^automation:/i.test(v))return \"Automation: \"+v.slice(11);if(/^behavior:/i.test(v))return \"Behavior: \"+v.slice(9);if(/^threat:/i.test(v))return \"Threat: \"+v.slice(7);return v});return status+(why.length?\" · \"+why.slice(0,3).join(\" · \")+(why.length>3?\" · +\"+(why.length-3)+\" more signals\":\"\"):\" · no detailed reason recorded\")}");section("function N(t){","function R(t,e,a,n){","function N(t){var e=d3.select(\"#score\");e.selectAll(\"*\").remove();var w=e.node().clientWidth||410,h=230,L=40,R=8,T=35,B=34,f={},bins=[-10,0,10,20,30,40,50,60,70,80,90];e.attr(\"viewBox\",\"0 0 \"+w+\" \"+h).attr(\"aria-label\",\"Threat scores with early stops separated\");(t.hist||[]).forEach(function(v){var b=+v.b,n=+v.n;if(Number.isFinite(b)&&Number.isFinite(n)){b=b<0||b===100?-10:Math.min(90,Math.floor(b/10)*10);f[b]=(f[b]||0)+n}});var vals=bins.map(function(v){return f[v]||0}),mx=Math.max(4,d3.max(vals)||0),x=d3.scaleBand(d3.range(11),[L,w-R]).padding(.22),y=d3.scaleLinear([0,mx],[h-B,T]).nice(),cut=function(q){q=Math.max(0,Math.min(99.9,q));return x(1+Math.floor(q/10))+(q%10)/10*x.step()},p25=cut(25),p70=cut(70);[[x(0),x.bandwidth(),\"#94a3b8\"],[x(1),p25-x(1),r],[p25,p70-p25,n],[p70,x(10)+x.bandwidth()-p70,a]].forEach(function(q){e.append(\"rect\").attr(\"x\",q[0]).attr(\"y\",T).attr(\"width\",Math.max(0,q[1])).attr(\"height\",h-B-T).attr(\"fill\",q[2]).attr(\"opacity\",.06)});e.append(\"g\").attr(\"class\",\"axis\").attr(\"transform\",\"translate(\"+L+\",0)\").call(d3.axisLeft(y).ticks(3).tickSize(-(w-L-R)).tickPadding(6).tickFormat(d3.format(\"~s\"))).select(\".domain\").remove();e.selectAll(\".scorebar\").data(vals).enter().append(\"rect\").attr(\"class\",\"scorebar\").attr(\"x\",function(v,j){return x(j)}).attr(\"width\",x.bandwidth()).attr(\"y\",function(v){return y(v)}).attr(\"height\",function(v){return Math.max(2,y(0)-y(v))}).attr(\"rx\",3).attr(\"fill\",function(v,j){return j===0?\"#94a3b8\":bins[j]>=70?a:bins[j]>=20?n:r}).attr(\"opacity\",function(v){return v?1:.2}).append(\"title\").text(function(v,j){return j===0?\"Not scored: \"+d(v)+\" early stops\":\"Score \"+bins[j]+\"–\"+(bins[j]===90?100:bins[j]+9)+\": \"+d(v)+\" requests; action is displayed separately\"});e.append(\"g\").attr(\"class\",\"axis\").attr(\"transform\",\"translate(0,\"+(h-B)+\")\").call(d3.axisBottom(x).tickValues([0,1,3,5,7,9]).tickFormat(function(j){return j===0?\"N/S\":String(bins[j])}).tickSize(0).tickPadding(7)).select(\".domain\").remove();[[p25,n,\"25\"],[p70,a,\"70\"]].forEach(function(q){e.append(\"line\").attr(\"x1\",q[0]).attr(\"x2\",q[0]).attr(\"y1\",T-10).attr(\"y2\",h-B).attr(\"stroke\",q[1]).attr(\"stroke-dasharray\",\"3 3\");e.append(\"text\").attr(\"x\",q[0]+3).attr(\"y\",T-15).attr(\"fill\",q[1]).attr(\"font-size\",10).text(q[2])});e.append(\"text\").attr(\"x\",x(0)+x.bandwidth()/2).attr(\"y\",T-15).attr(\"text-anchor\",\"middle\").attr(\"fill\",\"#94a3b8\").attr(\"font-size\",10).text(\"N/S\");var hi=d3.maxIndex(vals);if(vals[hi]>0)e.append(\"text\").attr(\"x\",x(hi)+x.bandwidth()/2).attr(\"y\",y(vals[hi])-5).attr(\"text-anchor\",\"middle\").attr(\"fill\",\"#fff\").attr(\"font-size\",11).text(c(vals[hi]))}");section("function H(t){","function P(t){","function H(t){var rows=(t.decisionSignals||[]).filter(function(v){return v&&+v.n>0&&v.k}).map(function(v){var raw=String(v.k),act=String(v.action||\"unknown\"),m=/^feed:(.+)/.exec(raw),label=raw;if(m){var f=x&&x.feeds&&x.feeds[m[1]];label=\"Threat list: \"+(f&&f.name?f.name:m[1].replace(/_/g,\" \"))}else if(raw===\"existing temporary security block\")label=\"Existing temporary IP block\";else if(raw===\"client identity unavailable\"||raw===\"shared-worker-client-identity\")label=\"Client identity unavailable\";else if(/^trap host:/i.test(raw))label=\"Trap hostname request\";else if(/^tripwire:/i.test(raw))label=\"Robots.txt tripwire path\";else if(/^campaign network:/i.test(raw))label=\"Attack-linked network\";else if(/^campaign TLS fingerprint:/i.test(raw))label=\"Attacker-linked TLS fingerprint\";else if(/^auto-learned block/i.test(raw))label=\"Previously auto-blocked IP\";else label=raw.replace(/^(automation|threat|behavior):/i,function(s,p){return p.toUpperCase()+\": \"});label=label.replace(/\\s+[+-]\\d+$/,\"\");var kind={block:\"Blocked\",challenge:\"Challenged\",reject:\"Rejected\",decoy:\"Decoy\",\"rate-limit\":\"Rate limited\"}[act]||act;return {l:kind+\" · \"+label,v:+v.n||0,x:\"signal matches\",c:act===\"block\"?a:act===\"challenge\"?n:i,act:act}}).sort(function(p,q){return q.v-p.v});var shown=rows.filter(function(v){return v.act===\"block\"}).slice(0,8).concat(rows.filter(function(v){return v.act===\"challenge\"}).slice(0,4),rows.filter(function(v){return v.act!==\"block\"&&v.act!==\"challenge\"}).slice(0,3)).sort(function(p,q){return q.v-p.v}).slice(0,15);R(\"signals\",shown,i,\"No recorded security-action reasons.\")}");html=html.replace("How risky were visitors?","Risk scores and early stops").replace("Threat score from 0 (safe) to 100 (dangerous)","Grey = not scored; score bands are not enforcement decisions").replace("Why requests were flagged","Why requests were blocked or challenged").replace("Most common reasons, by number of requests","Exact recorded signals grouped by actual action");var anchor='<div id="signals" style="display:grid;gap:12px"></div>';if(html.includes(anchor))html=html.replace(anchor,anchor+'<div style="font-size:11px;color:var(--dim);margin-top:8px">One request can match multiple signals.</div>');}return html.split("Asked to verify").join("Challenged");}
 function patchDashboardHtml(html, edits) { return edits.reduce((u, [a,b]) => u.includes(a) ? u.replace(a, () => b) : u, html); }
 const DASH_ENRICH_FIXES = [
   ["return{ip:g,ver:g.indexOf","return{ip:g,breakdown:t.breakdown,fieldSources:t.fieldSources,abuseReport:t.abuseReport,manualReport:t.manualReport,reportEvidenceUnavailable:t.reportEvidenceUnavailable,ver:g.indexOf"],
@@ -3079,7 +3074,7 @@ async function loadDashCC(env) {
       extra = patchDashboardHtml(extra, DASH_ENRICH_FIXES);
       extra = patchDashboardAccuracy(extra, true);
       if (extra) extra += "<script>\ndocument.addEventListener(\"click\", async function(event) {\n  const btn=event.target.closest?.(\"button[data-abuse-report-ip]\");\n  if (!btn || btn.disabled) return;\n  const panel=btn.closest(\"details\"), draft=panel?.querySelector(\"textarea\"), status=panel?.querySelector(\"[data-abuse-report-status]\");\n  if (!draft || !status) return;\n  const ip=decodeURIComponent(btn.dataset.abuseReportIp);\n  if (!window.confirm(\"Submit this reviewed report for \"+ip+\" to AbuseIPDB?\")) return;\n  btn.disabled=true;status.textContent=\"Submitting…\";\n  try {\n    const r=await fetch(\"/api/abuse-report\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({ip,reviewedComment:draft.value})});\n    const result=await r.json();\n    status.textContent=result.state===\"reported\"?\"Accepted by AbuseIPDB.\":result.error||\"Submission could not be confirmed.\";\n    if (result.state===\"reported\") btn.textContent=\"Report accepted\";\n    else if (result.state!==\"already_reported\") btn.disabled=false;\n  } catch {status.textContent=\"Submission could not be confirmed. Check My Reports before retrying.\";btn.disabled=false;}\n});\n</script>";
-      html = patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(html, DASH_MAIN_FIXES), DASH_OUTCOME_FIXES), DASH_UI_FOLLOWUP_MAIN_FIXES)
+      html = patchDashboardHtml(patchDashboardHtml(patchDashboardHtml(html, DASH_MAIN_FIXES), DASH_OUTCOME_FIXES), DASH_UI_FOLLOWUP_MAIN_FIXES);
       html = patchDashboardHtml(html, DASH_ALLOWED_ORIGIN_MAIN_FIXES);
       html = patchDashboardAccuracy(html, false);
       const at = html.lastIndexOf("</body>");
@@ -3126,6 +3121,7 @@ async function verifyAccessJWT(request, { anyAud = false } = {}) {
     const audOk = anyAud ? aud.length > 0 && aud.every((a) => typeof a === "string" && /^[0-9a-f]{32,128}$/i.test(a)) : aud.includes(ACCESS_AUD);
     if (header.alg !== "RS256" || !audOk || claims.iss !== ACCESS_ISSUER) return false;
     if (!claims.exp || Number(claims.exp) * 1000 <= Date.now()) return false;
+    if (claims.nbf != null && Number(claims.nbf) * 1000 > Date.now() + 60000) return false;
     const jwk = (await getAccessKeys()).find((k) => k.kid === header.kid && k.kty === "RSA");
     if (!jwk) return false;
     const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
@@ -3283,7 +3279,7 @@ async function readManualReportEvidence(env,ip) {
   return env.DB.prepare(`SELECT ts,host,path,method,status,action,reasons,origin_contacted,suspicious,verified_bot,verified_bot_category FROM events WHERE ip=? AND ts>? AND action='block' AND status=403 AND suspicious=1 AND origin_contacted=0 AND COALESCE(verified_bot,0)=0 AND COALESCE(verified_bot_category,'')='' AND (reasons LIKE '%threat:probe path%' OR reasons LIKE '%threat:exploit-like path%') AND ${MONITOR_D1} ORDER BY ts DESC LIMIT 100`).bind(ip,Date.now()-7*86400000).all().catch(()=>null);
 }
 
-async function getIPDetails(env, ip, ctx) {
+async function getIPDetails(env, ip, ctx, checkedExternal) {
   const since = Date.now() - 7 * 86400e3;
   const [summaryRows, eventRows, reportRows] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) hits, SUM(CASE WHEN action IN ('block','challenge') THEN weight ELSE 0 END) mitigated, MAX(score) max_score, MAX(threat_score) threat_score, MAX(automation_score) automation_score, MAX(behavior_score) behavior_score, MAX(confidence) confidence, MAX(ts) last, MAX(city) city, MAX(region) region, MAX(country) country, MAX(asn) asn, MAX(asorg) asorg, MAX(colo) colo, MAX(latitude) latitude, MAX(longitude) longitude, MAX(timezone) timezone, GROUP_CONCAT(DISTINCT mitigation_source) mitigations FROM events WHERE ip=? AND ts>? AND ${MONITOR_D1}`).bind(ip, since).all(),
@@ -3298,7 +3294,7 @@ async function getIPDetails(env, ip, ctx) {
   const feedHits = FEEDS.filter((f, bit) => mask & (2 ** bit)).map((f) => ({ id:f.id, name:f.name, category:f.cat, weight:f.w }));
   const feedScore = Math.min(feedHits.reduce((a, f) => a + f.weight, 0), 80);
   const feedConfidence = feedHits.length ? Math.min(100, 25 + feedHits.length * 15 + (feedHits.some((f) => f.id === "threatfox") ? 25 : 0)) : 0;
-  const cached = await env.INTEL.get("ipintel:v3:" + ip, "json").catch(() => null);
+  const cached = checkedExternal || await env.INTEL.get("ipintel:v3:" + ip, "json").catch(() => null);
   let external = cached;
   if (!external) {
     const results = await Promise.allSettled([
@@ -3662,7 +3658,7 @@ async function morningDigest(env) {
   const honey = await env.INTEL.list({ prefix: "honey:", limit: 200 }).then((l) => l.keys.filter((k) => Number(k.name.split(":")[1]) > since).length).catch(() => 0);
   const camp = await campaigns(env);
   const mode = await env.INTEL.get("attack:mode").then((v) => !!v).catch(() => false);
-  const facts = "Last 24 hours. Blocked requests: " + blocked.n + " from " + blocked.ips + " IPs (all got a 403 and never reached the sites). Challenged: " + chal.n + ". Top blocked sources: " + (top.map((x) => (x.cc || "?") + " " + String(x.org || "").slice(0, 28) + " x" + x.n + " (" + String(x.reasons || "").replace(/\s*\+\d+/g, "").slice(0, 50) + ")").join("; ") || "none") + ". Honeypot login attempts captured: " + honey + ". Known attacker tools and networks being auto-blocked: " + (camp.ua.length + camp.asn.length) + ". Attack mode active: " + (mode ? "yes" : "no") + ".";
+  const facts = "Last 24 hours. Blocked requests: " + blocked.n + " from " + blocked.ips + " IPs (all got a 403 and never reached the sites). Challenged: " + chal.n + ". Top blocked sources: " + (top.map((x) => (/^[A-Z]{2}$/.test(x.cc || "") ? x.cc : "unknown") + " " + String(x.org || "").replace(/[^A-Za-z0-9 .,&-]/g, "").slice(0, 28) + " x" + Math.max(0, Number(x.n) || 0) + " (" + String(x.reasons || "").replace(/\s*\+\d+/g, "").replace(/[^A-Za-z0-9 :,/._-]/g, "").slice(0, 50) + ")").join("; ") || "none") + ". Honeypot login attempts captured: " + honey + ". Known attacker tools and networks being auto-blocked: " + (camp.ua.length + camp.asn.length) + ". Attack mode active: " + (mode ? "yes" : "no") + ".";
   let text = "";
   try { const ai = await meteredAI(env, "emerging", { messages: [{ role: "system", content: "You write a short morning security text message for a website owner. Plain English, at most 55 words, no markdown, no emojis. Say how many requests were blocked and anything notable. Use only the facts given and do not invent anything." }, { role: "user", content: redactForInference(facts) }], max_tokens: 130 }); text = String((ai && ai.response) || "").trim(); } catch {}
   if (text.length < 20) text = "Blocked " + blocked.n + " requests from " + blocked.ips + " IPs and challenged " + chal.n + " in the last 24h. " + honey + " honeypot logins captured. Attack mode: " + (mode ? "on" : "off") + ".";
@@ -3719,7 +3715,8 @@ async function attackSummary(env, i) {
     const p = new Promise((resolve) => setTimeout(() => resolve(fallback), 3000));
     const run = meteredAI(env, "critical", { max_tokens: 60, messages: [
       { role: "system", content: "You write one short plain-English sentence (max 22 words) for a text-message alert saying what kind of attack this is and what the attacker wants. No greeting, no hedging, no markdown." },
-      { role: "user", content: redactForInference("Host: " + i.host + "\nRequest: " + String(i.path || "").split("?", 1)[0].slice(0, 160) + "\nCountry: " + (i.country || "?") + "\nNetwork: " + (i.asorg || "?") + "\nSignals: " + String(i.reasons || "").slice(0, 300) + "\nListed on threat lists as: " + (why || "none") + "\nRule-based guess: " + fallback) } ] })
+      // Request paths, headers and network names are written by the requester, so only fixed local categories reach the model.
+      { role: "user", content: "Attack category: " + attackKind(i) + "\nThreat-list categories: " + (why || "none") + "\nWrite a short summary using only these categories." } ] })
       .then((r) => { const t = String((r && (r.response || r.result || "")) || "").replace(/\s+/g, " ").trim(); return t && t.length < 220 ? t : fallback; }).catch(() => fallback);
     return await Promise.race([run, p]);
   } catch { return fallback; }
@@ -3742,7 +3739,6 @@ function queueSendblueAlert(env, ctx, host, reason, info) {
 }
 
 /* ---------- Learning layer ---------- */
-const DECOY_RE = /^\/(config\.env|secrets\.txt|backup\.env|aws-credentials\.txt|admin\/credentials\.json)$/i;
 let learnCache = { at: 0, v: null };
 async function getLearn(env) {
   const now = Date.now();
@@ -3757,21 +3753,11 @@ function netKey(ip) {
   const p = ip.split(".");
   return p.length === 4 ? p[0] + "." + p[1] + "." + p[2] : "";
 }
-function netToCidr(k) {
-  if (k.startsWith("v6:")) { const [, a, b] = k.split(":"); const w0 = parseInt(a, 16), w1 = parseInt(b, 16); return [w0 >>> 16, w0 & 0xffff, w1 >>> 16, w1 & 0xffff].map((x) => x.toString(16)).join(":") + "::/64"; }
-  return k + ".0/24";
-}
 const ownerSeen = new Map();
 function markOwner(env, ctx, ip) {
   if (!isPublicLookupIp(ip) || Date.now() - (ownerSeen.get(ip) || 0) < 3600e3) return;
   ownerSeen.set(ip, Date.now());
   ctx.waitUntil(env.INTEL.put("owner:" + ip, "1", { expirationTtl: 14 * 86400 }).catch(() => {}));
-}
-function decoyResponse(path) {
-  const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (x) => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[x % 32]).join("");
-  const json = /json$/i.test(path);
-  const body = json ? JSON.stringify({ aws_access_key_id: "AKIA" + rnd(16), aws_secret_access_key: rnd(40), db_password: rnd(14) }, null, 2) : "APP_ENV=production\nDB_HOST=10.0.4.12\nDB_USER=app\nDB_PASSWORD=" + rnd(16) + "\nAWS_ACCESS_KEY_ID=AKIA" + rnd(16) + "\nAWS_SECRET_ACCESS_KEY=" + rnd(40) + "\n";
-  return new Response(body, { headers: { "content-type": json ? "application/json" : "text/plain", "cache-control": "no-store" } });
 }
 async function cfGraphql(token, query) {
   const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: JSON.stringify({ query }) });
@@ -3830,83 +3816,6 @@ async function learnFromTraffic(env) {
 }
 
 /* ---------- Attack drill (removable) ---------- */
-const DRILL_HOSTS = ["scotthome.xyz", "agentictrader.org", "tansbylyla.com", "remoteconnect-chrome.dev", "play.scotthome.xyz"];
-const DRILL_PATHS = [
-  ["GET /.env", "probe path +40"], ["GET /.git/config", "probe path +40"], ["POST /wp-login.php", "probe path +40"], ["GET /wp-admin/setup-config.php", "probe path +40"],
-  ["GET /phpmyadmin/index.php", "probe path +40"], ["GET /cgi-bin/luci/;stok=/locale", "exploit pattern +45"], ["GET /index.php?id=1%27%20UNION%20SELECT%201,2,3--", "exploit pattern +45"],
-  ["GET /vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php", "exploit pattern +45"], ["POST /api/v1/login", "credential stuffing burst +25"], ["GET /actuator/env", "probe path +40"],
-  ["GET /.aws/credentials", "probe path +40"], ["GET /server-status", "probe path +40"], ["GET /?s=../../../../etc/passwd", "exploit pattern +45"], ["POST /xmlrpc.php", "probe path +40"],
-];
-const DRILL_UAS = ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"];
-async function runDrill(env, ctx, opts = {}) {
-  const id = "d" + Date.now().toString(36);
-  const nIps = Math.min(Math.max(Number(opts.ips) || 3, 1), 6);
-  const buf = await env.INTEL.get("feed:threatfox", "arrayBuffer").catch(() => null);
-  const arr = buf && buf.byteLength % 8 === 0 ? new Uint32Array(buf) : new Uint32Array(0);
-  const toIp = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
-  const ips = new Set();
-  for (let tries = 0; ips.size < nIps && tries < 200 && arr.length; tries++) ips.add(toIp(arr[2 * Math.floor(Math.random() * (arr.length / 2))]));
-  if (!ips.size) return { error: "no ThreatFox IPs in feed cache" };
-  const attackers = [];
-  for (const ip of ips) {
-    const g = geoSummary(await lookupJson("https://ipwho.is/" + ip).catch(() => null)) || {};
-    attackers.push({ ip, country: g.countryCode || "NL", city: g.city || "", region: g.region || "", latitude: g.latitude, longitude: g.longitude, timezone: g.timezone || "", asn: Number(g.asn) || 0, asorg: g.isp || "" });
-  }
-  const now = Date.now(), span = 9 * 60e3, perIp = Math.max(8, Math.floor((Number(opts.events) || 120) / attackers.length));
-  const rows = [];
-  for (const a of attackers) {
-    const host = DRILL_HOSTS[Math.floor(Math.random() * DRILL_HOSTS.length)];
-    const ua = DRILL_UAS[Math.floor(Math.random() * DRILL_UAS.length)];
-    for (let i = 0; i < perIp; i++) {
-      const [path, why] = DRILL_PATHS[Math.floor(Math.random() * DRILL_PATHS.length)];
-      const ts = now - span + Math.floor((i / perIp) * span) + Math.floor(Math.random() * 4000);
-      const rate = 20 + Math.floor(i / 3);
-      const threat = 60, automation = Math.min(95, 45 + i * 3), behavior = Math.min(95, 40 + Math.floor(rate / 2));
-      const score = Math.min(99, Math.max(threat, automation, behavior) + (i > 2 ? 10 : 0));
-      const action = i < 2 ? "challenge" : "block";
-      const reasons = ["threat:feed:threatfox +60", "behavior:" + why, "behavior:rate " + rate + "/min +" + Math.min(30, rate - 10), i > 3 ? "automation:no browser verification after repeat visits +15" : "", i > 6 ? "behavior:many unique paths +20" : ""].filter(Boolean).join(", ");
-      rows.push({ ts, ip: a.ip, country: a.country, asn: a.asn, asorg: a.asorg, host, path, ua, score, action, reasons, weight: 1, city: a.city, region: a.region, region_code: "", continent: "", latitude: a.latitude, longitude: a.longitude, timezone: a.timezone, colo: ["AMS", "FRA", "IAD", "ORD"][Math.floor(Math.random() * 4)], verified_bot_category: "", tls_version: "TLSv1.3", mitigationSource: action === "block" ? "Cloudflare Threat Gateway · blocked" : "Cloudflare Turnstile · challenge", method: path.split(" ")[0], status: 403, threat_score: threat, automation_score: automation, behavior_score: behavior, confidence: 92, fingerprint: "drill:" + id, drill: id });
-    }
-  }
-  const stmt = env.DB.prepare("INSERT INTO events (ts,ip,country,asn,asorg,host,path,ua,score,action,reasons,weight,city,region,region_code,continent,latitude,longitude,timezone,colo,verified_bot_category,tls_version,mitigation_source,method,status,threat_score,automation_score,behavior_score,confidence,fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-  await env.DB.batch(rows.map((e) => stmt.bind(e.ts, e.ip, e.country, e.asn, e.asorg, e.host, e.path, e.ua, e.score, e.action, e.reasons, e.weight, e.city, e.region, e.region_code, e.continent, e.latitude ?? null, e.longitude ?? null, e.timezone, e.colo, e.verified_bot_category, e.tls_version, e.mitigationSource, e.method, e.status, e.threat_score, e.automation_score, e.behavior_score, e.confidence, e.fingerprint)));
-  for (const e of rows) writeAE(env, e);
-  const sms = [];
-  if (opts.sms !== false) for (const a of attackers) {
-    const last = rows.filter((r) => r.ip === a.ip && r.action === "block").pop();
-    if (!last) continue;
-    try { { const i = { action: last.action, ip: a.ip, host: last.host, score: last.score, country: last.country, asorg: last.asorg, path: last.path, ua: last.ua, reasons: last.reasons }; await sendSendblue(env, alertText(i, await attackSummary(env, i))); } sms.push(a.ip); } catch (e) { sms.push("failed: " + String(e.message || e).slice(0, 80)); }
-  }
-  const active = (await env.INTEL.get("drill:active", "json").catch(() => null)) || [];
-  active.push({ id, at: now, ips: [...ips], events: rows.length });
-  await env.INTEL.put("drill:active", JSON.stringify(active));
-  return { id, ips: [...ips], events: rows.length, sms };
-}
-async function removeDrill(env, id) {
-  const active = (await env.INTEL.get("drill:active", "json").catch(() => null)) || [];
-  const ids = id === "all" ? active.map((d) => d.id) : [id];
-  const removed = (await env.INTEL.get("drill:removed", "json").catch(() => null)) || [];
-  let deleted = 0;
-  for (const d of ids) {
-    if (!/^[a-z0-9]{6,20}$/.test(d)) continue;
-    const r = await env.DB.prepare("DELETE FROM events WHERE fingerprint = ?").bind("drill:" + d).run();
-    deleted += (r.meta && r.meta.changes) || 0;
-    if (!removed.includes(d)) removed.push(d);
-    const drill = active.find((x) => x.id === d);
-    if (drill) for (const ip of drill.ips) await env.INTEL.delete("ipintel:v3:" + ip).catch(() => {});
-  }
-  await env.INTEL.put("drill:removed", JSON.stringify(removed.slice(-200)));
-  await env.INTEL.put("drill:active", JSON.stringify(active.filter((d) => !ids.includes(d.id))));
-  return { removed: ids, d1RowsDeleted: deleted };
-}
-async function processDrillCommand(env, ctx) {
-  const cmd = await env.INTEL.get("drill:command", "json").catch(() => null);
-  if (!cmd) return null;
-  await env.INTEL.delete("drill:command");
-  const result = cmd.op === "remove" ? await removeDrill(env, cmd.id || "all") : await runDrill(env, ctx, cmd);
-  await env.INTEL.put("drill:last", JSON.stringify({ at: Date.now(), cmd, result }));
-  return result;
-}
 
 let CF_ZONE_IDS = ["516a0fb7d7534c446b61bba4077e3bf9","00a8558fea97e5286e20834ea00203de","c84cb192192d61117152ee95a682f900","4a152b839d882bfc1e260ebfdb875c26"];
 
@@ -3937,7 +3846,7 @@ async function cloudflareEdgeSummary(env, range) {
       if (!res.ok || body.errors || !body.data) { if (!zoneOk) deniedZones.push(zoneTag); break; }
       zoneOk = true; windowsOk++;
       for (const zone of (body.data.viewer?.zones || [])) for (const row of (zone.firewallEventsAdaptiveGroups || [])) {
-        const n = Number(row.count || 0), d = row.dimensions || {}, action = String(d.action || "unknown").toLowerCase(), source = String(d.source || "unknown"), country = String(d.clientCountryName || "unknown"), ua = String(d.userAgent || "");
+        const n = Number(row.count || 0), d = row.dimensions || {}, action = String(d.action || "unknown").toLowerCase(), source = String(d.source || "unknown"), country = String(d.clientCountryName || "unknown");
         if (isCloudflareMonitorEdge(d) || String(d.clientRequestPath || "") === "/__diag") continue;
         events += n; actions[action] = (actions[action] || 0) + n; sources[source] = (sources[source] || 0) + n; countries[country] = (countries[country] || 0) + n;
       }
@@ -3992,7 +3901,7 @@ async function cloudflareForensics(env, range) {
       byIp[ip].n += n; add(byIp[ip].hosts, d.clientRequestHTTPHost, n); add(byIp[ip].paths, path, n); add(byIp[ip].methods, d.clientRequestHTTPMethodName, n); add(byIp[ip].agents, ua || "unknown", n); add(byIp[ip].actions, d.securityAction || "unknown", n);
     }
     for (const row of (firewall?.firewallEventsAdaptiveGroups || [])) {
-        const n = Number(row.count || 0), d = row.dimensions || {}, ip = String(d.clientIP || "unknown"), action = String(d.action || "unknown").toLowerCase(), ua = String(d.userAgent || "");
+        const n = Number(row.count || 0), d = row.dimensions || {}, ip = String(d.clientIP || "unknown"), action = String(d.action || "unknown").toLowerCase();
         if (isCloudflareMonitorEdge(d) || String(d.clientRequestPath || "") === "/__diag") continue;
         if (!/^(block|challenge|managed_challenge|js_challenge)$/.test(action)) continue;
         attackEvents += n; add(mitigated, action, n);
@@ -4223,26 +4132,39 @@ async function dashboard(request, env, ctx) {
   const readOnly = request.method === "GET" || request.method === "HEAD";
   const analysisOnly = request.method === "POST" && (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis");
   const expectedAdmin = String(env.OPERATOR_EMAIL || "").trim().toLowerCase();
+  const isOperator = !!expectedAdmin && String(actor.email || "").trim().toLowerCase() === expectedAdmin;
   if (url.pathname.startsWith("/api/") && !readOnly) {
-    if (!analysisOnly && (!expectedAdmin || String(actor.email || "").trim().toLowerCase() !== expectedAdmin)) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
+    if (!analysisOnly && !isOperator) return Response.json({ error:"This account is a read-only viewer." }, { status:403, headers:{"cache-control":"no-store"} });
     const origin = request.headers.get("origin");
     if (origin !== url.origin) return Response.json({ error:"Open the dashboard before making changes." }, { status:403, headers:{"cache-control":"no-store"} });
   }
-  markOwner(env, ctx, dashboardIp);
-  let analysisIp=null;
+  // Only the operator's own address is exempted from automatic blocks; a read-only viewer gets no exemption.
+  if (isOperator) markOwner(env, ctx, dashboardIp);
+  let lookupIp=null, lookupExternal;
+  if (url.pathname === "/api/ip") {
+    if (request.method !== "GET") return Response.json({ error:"Method not allowed." }, { status:405, headers:{"cache-control":"no-store", allow:"GET"} });
+    lookupIp = canonicalClientIp((url.searchParams.get("ip") || "").trim());
+    if (!lookupIp || !isPublicLookupIp(lookupIp)) return Response.json({ error:"Only a public IPv4 or IPv6 address can be looked up." }, { status:400 });
+    // A viewer may read intelligence the operator already gathered, but cannot start new provider lookups.
+    lookupExternal = await env.INTEL.get("ipintel:v3:" + lookupIp, "json").catch(() => null);
+    if (!lookupExternal && !isOperator) return Response.json({ error:"Fresh IP lookups require operator access." }, { status:403, headers:{"cache-control":"no-store"} });
+  }
+  let analysisIp=null, analysisExternal;
   if (url.pathname === "/api/ip-analysis" && request.method === "POST") {
     const bytes=await boundedBody(request,2048);
     if (!bytes) return Response.json({error:"Analysis request too large."},{status:413});
     let body; try {body=JSON.parse(new TextDecoder().decode(bytes));} catch {return Response.json({error:"Invalid request."},{status:400});}
     analysisIp=canonicalClientIp(typeof body?.ip==="string"?body.ip.trim():null);
     if (!analysisIp || !isPublicLookupIp(analysisIp)) return Response.json({error:"Only a public IP can be analyzed."},{status:400});
+    analysisExternal = await env.INTEL.get("ipintel:v3:" + analysisIp, "json").catch(() => null);
+    if (!analysisExternal && !isOperator) return Response.json({ error:"Fresh IP lookups require operator access." }, { status:403, headers:{"cache-control":"no-store"} });
   }
-  const expensive = (url.pathname === "/api/stats" || url.pathname === "/api/incidents" || url.pathname === "/api/threat-memory" || url.pathname === "/api/intel") && request.method === "GET" || (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis") && request.method === "POST";
+  const expensive = (url.pathname === "/api/stats" || url.pathname === "/api/incidents" || url.pathname === "/api/threat-memory" || url.pathname === "/api/intel" || url.pathname === "/api/ip" && !lookupExternal) && request.method === "GET" || (url.pathname === "/api/ip-analysis" || url.pathname === "/api/incident-analysis") && request.method === "POST";
   if (expensive) {
     if (!env.RATE || typeof actor.sub !== "string" || !actor.sub || actor.sub.length>128) return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}});
     try {
       const quota = env.RATE.get(env.RATE.idFromName("dashboard-cost:all"));
-      if (!await quota.reserveDashboard(actor.sub,url.pathname)) return Response.json({error:"Dashboard quota reached."},{status:429,headers:{"retry-after":"60","cache-control":"no-store"}});
+      if (!await quota.reserveDashboard(actor.sub,url.pathname,url.pathname === "/api/ip" && !lookupExternal || url.pathname === "/api/ip-analysis" && !analysisExternal)) return Response.json({error:"Dashboard quota reached."},{status:429,headers:{"retry-after":"60","cache-control":"no-store"}});
     } catch { return Response.json({error:"Dashboard quota unavailable."},{status:503,headers:{"cache-control":"no-store"}}); }
   }
   if (url.pathname.startsWith("/api/") && env.RATE && isPublicLookupIp(dashboardIp)) {
@@ -4318,11 +4240,11 @@ async function dashboard(request, env, ctx) {
     return Response.json(data, { headers: { "cache-control": "no-store" } });
   }
   if (url.pathname === "/api/ip-analysis" && request.method === "POST") {
-    const detail=await getIPDetails(env,analysisIp,ctx), last=detail.events[0];
+    const detail=await getIPDetails(env,analysisIp,ctx,analysisExternal), last=detail.events[0];
     const input={ip:analysisIp,decision:last?.delivery||last?.action||"observed",summary:detail.summary,network:String(detail.cloudflare.asorg||detail.external?.rdap?.name||"this network").slice(0,120),flags:Object.entries(detail.external?.geo?.security||{}).filter(([,v])=>v===true).map(([k])=>k).slice(0,6),reasons:String(last?.reasons||"").slice(0,300)};
     return Response.json(await generateIpAnalysis(env,input),{headers:{"cache-control":"no-store"}});
   }
-  if (url.pathname === "/api/ip") { const ip = canonicalClientIp((url.searchParams.get("ip") || "").trim()); if (!ip || !isPublicLookupIp(ip)) return Response.json({ error: "Only a public IPv4 or IPv6 address can be looked up." }, { status: 400 }); return Response.json(await getIPDetails(env, ip, ctx), { headers: { "cache-control": "no-store" } }); }
+  if (url.pathname === "/api/ip") return Response.json(await getIPDetails(env, lookupIp, ctx, lookupExternal), { headers: { "cache-control": "no-store" } });
   if (url.pathname === "/api/abuse-report" && request.method === "POST") {
     const answer=(body,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store"}});
     const bytes=await boundedBody(request,2048);
@@ -4977,15 +4899,20 @@ export class RateLimiter extends DurableObject {
     const day=new Date().toISOString().slice(0,10), state=await this.ctx.storage.get("inference-v1");
     return state?.day===day ? state : {day,used:{critical:0,emerging:0,dashboard:0,reserve:0},providers:{}};
   }
-  async reserveDashboard(actor, route) {
-    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/incidents","/api/incident-analysis","/api/threat-memory","/api/intel"].includes(route)) return false;
-    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"||route==="/api/incidents"||route==="/api/threat-memory"?6:route==="/api/intel"?20:3;
+  async reserveDashboard(actor, route, fresh=false) {
+    if (typeof actor!=="string" || !actor || actor.length>128 || !["/api/stats","/api/ip-analysis","/api/incidents","/api/incident-analysis","/api/threat-memory","/api/intel","/api/ip"].includes(route)) return false;
+    const window=Math.floor(Date.now()/60000), limit=route==="/api/stats"||route==="/api/incidents"||route==="/api/threat-memory"?6:route==="/api/intel"?20:route==="/api/ip"?(fresh?6:20):3;
     return this.ctx.storage.transaction(async txn=>{
       const old=await txn.get("dashboard-cost"), state=old?.window===window?old:{window,total:0,users:{}};
       const key=actor+":"+route, mine=Number(state.users[key]||0);
       if(state.total>=30 || mine>=limit) return false;
+      // Fresh IP lookups call paid or rate-limited providers, so they share one daily budget across every account.
+      const day=new Date().toISOString().slice(0,10);
+      const oldDaily=fresh ? await txn.get("dashboard-ip-daily") : null, daily=oldDaily?.day===day?oldDaily:{day,count:0};
+      if(fresh && daily.count>=200) return false;
       state.total++; state.users[key]=mine+1;
       await txn.put("dashboard-cost",state);
+      if(fresh) await txn.put("dashboard-ip-daily",{day,count:daily.count+1});
       return true;
     });
   }

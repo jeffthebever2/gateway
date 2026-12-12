@@ -80,6 +80,20 @@ Add a repository secret `CLOUDFLARE_API_TOKEN` (Settings → Secrets and variabl
 Create an environment named `production` (Settings → Environments) and, if you want, require your approval on it so
 nothing deploys without a click.
 
+Optional: add `CLOUDFLARE_HEALTH_READ_TOKEN`, a token with only Workers KV Storage Read. The hourly Health workflow
+uses it instead of the deploy token when it exists.
+
+### Checks on every pull request
+
+- **CI:** `npm ci`, `npm audit --audit-level=high`, the full test suite and a Wrangler bundle dry run.
+- **Secret scan:** the gitleaks CLI reads the whole git history and fails on any committed secret.
+- **CodeQL:** security-and-quality queries for the Worker and for these workflows. The SARIF report is kept as a
+  build artifact, every finding is listed in the check, and a finding rated high or critical fails it. Results are
+  not uploaded, so it runs alongside GitHub's default code scanning setup.
+- **Dependabot** proposes npm and action updates weekly. Every action is pinned to a full commit SHA, every workflow
+  starts with read-only permissions, Release and Rollback run only from `main`, and the deploy token is given only to
+  the steps that deploy.
+
 ## Monitoring
 
 - The Access-protected main dashboard includes a compact **Attack analyst · observe only** panel. It groups the latest 24 hours of Worker-recorded suspicious requests by host and technique, with 30 minutes of quiet separating episodes. The panel starts with three groups and a focused summary; View all exposes the rest in a scrollable list. It shows distinct IPs, distinct paths, timing, local blocks/challenges and known origin contact. Recorded paths and related patterns are in the evidence disclosure. An authenticated viewer can request an on-demand Workers AI interpretation built from fixed target labels and bounded counts; the next check is deterministic, and a signal-based summary is used when AI is unavailable. `/api/incidents` and `/api/incident-analysis` have the same durable dashboard quota as other costly endpoints.
