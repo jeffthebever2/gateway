@@ -316,3 +316,24 @@ test('#3 a new broad range waits for review but does not freeze the rest of the 
   const sent=puts.at(-1).map(x=>x.ip);
   assert(!sent.some(ip=>/^14\.0\.0\.0\/16$/.test(ip)),'the broad range is not sent');
 });
+
+test('#3 an approved broad range joins the firewall list first, while other broad ranges keep waiting',async()=>{
+  const now=Date.now();
+  const kv=store({status:JSON.stringify({spamhaus_drop:{ok:true,fetchedAt:now},feodo:{ok:true,fetchedAt:now},threatfox:{ok:true,fetchedAt:now}})});
+  const feed=(ranges)=>{const a=new Uint32Array(ranges.length*2);ranges.forEach(([lo,hi],i)=>{a[i*2]=lo;a[i*2+1]=hi;});return a.buffer;};
+  const live=[];for(let i=0;i<500;i++)live.push({ip:'11.0.'+(i>>8)+'.'+(i&255),comment:'feed: threatfox'});
+  const fresh=[];for(let i=0;i<500;i++)fresh.push([0x0c000000+i,0x0c000000+i]);
+  kv.data.set('feed:spamhaus_drop',feed([[0x0e000000,0x0e00ffff],[0x0f000000,0x0f00ffff]]));kv.data.set('feed:feodo',feed([[0x0d000002,0x0d000002]]));kv.data.set('feed:threatfox',feed(fresh));
+  kv.data.set('waf_sync:approved_wide',JSON.stringify({ranges:{'4:234881024/16':{ip:'14.0.0.0/16',feed:'spamhaus_drop',at:now}}}));
+  const puts=[];const orig=globalThis.fetch;
+  globalThis.fetch=async(u,init={})=>{if(init.method==='PUT'){puts.push(JSON.parse(init.body));return Response.json({success:true,result:{operation_id:'op'}});}
+    return Response.json({success:true,result:live,result_info:{cursors:{}}});};
+  let r;try{ await worker.syncWafList({CF_OPS_TOKEN:'t',WAF_LIST_ID:'l',INTEL:kv}); kv.data.delete('waf_sync');
+    r=await worker.syncWafList({CF_OPS_TOKEN:'t',WAF_LIST_ID:'l',INTEL:kv}); } finally { globalThis.fetch=orig; }
+  assert.equal(r.state,'submitted',JSON.stringify(r.delta));
+  assert.equal(r.delta.wideAdds,0);assert.equal(r.delta.heldWide,1);
+  assert.deepEqual(r.delta.wideRanges,[{ip:'15.0.0.0/16',feed:'spamhaus_drop'}]);
+  const sent=puts.at(-1).map(x=>x.ip);
+  assert(sent.includes('14.0.0.0/16'),'the approved range is sent');
+  assert(!sent.includes('15.0.0.0/16'),'the unapproved range is not sent');
+});

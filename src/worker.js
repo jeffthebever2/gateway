@@ -92,6 +92,8 @@ const VERDICT_MAX = 5000;
 const VERDICT_MAX_HITS = 120;
 const WAF_LIST_MAX = 6000;
 const WAF_FEEDS = ["spamhaus_drop", "feodo", "threatfox"];
+// Broad feed ranges (wider than IPv4 /24 or IPv6 /64) join the firewall list only after the operator approves them.
+const WIDE_APPROVALS_KEY = "waf_sync:approved_wide", WIDE_REVIEW_MAX = 20;
 
 const CHALLENGE_AT = 25;
 const BLOCK_AT = 70;
@@ -1260,7 +1262,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v13";
+const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v14";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
@@ -1433,11 +1435,11 @@ function listGuardKey(raw) {
   const w = ipv6Words(ip), prefix = bits==null?128:Number(bits);
   return w && Number.isInteger(prefix) && prefix>=0 && prefix<=128 ? "6:"+v6Key(w,prefix)+"/"+prefix : "";
 }
-function listChangeGuard(old,newItems) {
+function listChangeGuard(old,newItems,approved=new Set()) {
   const before = new Set(old.map(x=>listGuardKey(x.ip)).filter(Boolean));
   const after = new Set(newItems.map(x=>listGuardKey(x.ip)).filter(Boolean));
   const additions = [...after].filter(x=>!before.has(x)), removals = [...before].filter(x=>!after.has(x));
-  const wideAdds = additions.filter(k => Number(k.split("/").at(-1)) < (k.startsWith("4:") ? 24 : 64)).length;
+  const wideAdds = additions.filter(k => !approved.has(k) && Number(k.split("/").at(-1)) < (k.startsWith("4:") ? 24 : 64)).length;
   const limit = Math.max(30, Math.min(200, Math.floor(before.size * .08)));
   return { additions:additions.length, removals:removals.length, wideAdds, limit, allowed: before.size>0 && after.size>0 && wideAdds===0 && additions.length+removals.length<=limit };
 }
@@ -1494,22 +1496,25 @@ async function syncWafList(env) {
     const L=new Map(live.filter(feedOwned).map(x=>[listGuardKey(x.ip),x]).filter(([k])=>k));
     const C=new Map(items.filter(x=>/^feed: /.test(x.comment)).map(x=>[listGuardKey(x.ip),x]));
     const prevProposal=await kvJson(env,"waf_sync:proposal",null);
+    // Broad ranges the operator approved on the dashboard (see /api/waf/approve-wide) may be added like any other entry.
+    const approved=new Set(Object.keys((await kvJson(env,WIDE_APPROVALS_KEY,{})).ranges||{}));
     const P=new Set(Array.isArray(prevProposal?.keys)?prevProposal.keys:[...L.keys()]);
     const target=items.filter(x=>!/^feed: /.test(x.comment)); let heldAdds=0, heldRemovals=0;
     for (const [k,x] of C) { if (L.has(k)||P.has(k)) target.push(x); else heldAdds++; }
     for (const [k,x] of L) if (!C.has(k)&&P.has(k)&&target.length<WAF_LIST_MAX) { target.push({ip:x.ip,comment:x.comment}); heldRemovals++; }
     await env.INTEL.put("waf_sync:proposal",JSON.stringify({at,keys:[...C.keys()]}));
-    let d={...listChangeGuard(live,target),heldAdds,heldRemovals};
+    let d={...listChangeGuard(live,target,approved),heldAdds,heldRemovals};
     // Over budget but with no broad range: move towards the target by at most the budget per run instead of holding
     // forever while the feeds keep moving. Stale entries leave first so a full list has room for new ones.
     // A new broad range (wider than IPv4 /24 or IPv6 /64) is never added automatically; it waits for review while the
     // rest of the list keeps moving, so one broad entry cannot freeze every other change.
     if (!d.allowed && live.length && target.length) {
       const liveKeys=new Set(live.map(x=>listGuardKey(x.ip)).filter(Boolean)), targetKeys=new Set(target.map(x=>listGuardKey(x.ip)).filter(Boolean));
-      const wideKey=k=>Number(k.split("/").at(-1))<(k.startsWith("4:")?24:64);
+      const wideKey=k=>!approved.has(k)&&Number(k.split("/").at(-1))<(k.startsWith("4:")?24:64);
       const newAdds=target.filter(x=>{const k=listGuardKey(x.ip);return k&&!liveKeys.has(k);});
-      const heldWide=newAdds.filter(x=>wideKey(listGuardKey(x.ip))).length;
-      const pendingDrops=[...liveKeys].filter(k=>!targetKeys.has(k)), pendingAdds=newAdds.filter(x=>!wideKey(listGuardKey(x.ip)));
+      const wideWaiting=newAdds.filter(x=>wideKey(listGuardKey(x.ip))), heldWide=wideWaiting.length;
+      // Approved broad ranges go first, so an approval takes effect at the next list update rather than in a day.
+      const pendingDrops=[...liveKeys].filter(k=>!targetKeys.has(k)), pendingAdds=newAdds.filter(x=>!wideKey(listGuardKey(x.ip))).sort((a,b)=>approved.has(listGuardKey(b.ip))-approved.has(listGuardKey(a.ip)));
       // Share the budget between both directions, giving any unused share to the other.
       let nDrop=Math.min(pendingDrops.length,Math.ceil(d.limit/2));
       const nAdd=Math.min(pendingAdds.length,d.limit-nDrop,Math.max(0,WAF_LIST_MAX-(live.length-nDrop)));
@@ -1517,7 +1522,7 @@ async function syncWafList(env) {
       const dropKeys=new Set(pendingDrops.slice(0,nDrop)), adds=pendingAdds.slice(0,nAdd);
       const step=live.filter(x=>!dropKeys.has(listGuardKey(x.ip))).map(x=>({ip:x.ip,comment:x.comment||""})).concat(adds).slice(0,WAF_LIST_MAX);
       target.length=0; target.push(...step);
-      d={...listChangeGuard(live,target),heldAdds,heldRemovals,heldWide,budgeted:true};
+      d={...listChangeGuard(live,target,approved),heldAdds,heldRemovals,heldWide,wideRanges:wideWaiting.slice(0,WIDE_REVIEW_MAX).map(x=>({ip:String(x.ip),feed:String(x.comment||"").replace(/^feed: /,"").slice(0,40)})),budgeted:true};
     }
     const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(target.map(x=>listGuardKey(x.ip)).sort().join(","))))).map(x=>x.toString(16).padStart(2,"0")).join("").slice(0,16);
     const result={...common,items:live.length,feeds:feedCounts,delta:d};
@@ -4379,6 +4384,22 @@ async function dashboard(request, env, ctx) {
     await env.INTEL.put("cfg", JSON.stringify({ ...cfg, detectorOff:next }));
     return Response.json({ host:body.host, resumeAt:next[body.host]??null, state:"saved; edge policy unchanged" }, { headers:{"cache-control":"no-store"} });
   }
+  if (url.pathname === "/api/waf/approve-wide" && request.method === "POST") {
+    const answer=(body,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store"}});
+    const bytes=await boundedBody(request,512);
+    let body=null; try { body=bytes?JSON.parse(new TextDecoder().decode(bytes)):null; } catch {}
+    const key=listGuardKey(typeof body?.range==="string"?body.range:"");
+    if (!key || typeof body?.approve!=="boolean") return answer({error:"Choose a broad range and approve or withdraw."},400);
+    const store=await kvJson(env,WIDE_APPROVALS_KEY,{}), ranges={...(store.ranges||{})};
+    if (body.approve) {
+      // Only a range the last list update actually held for review can be approved, so this cannot add arbitrary networks.
+      const sync=await kvJson(env,"waf_sync",{}), waiting=(sync.delta?.wideRanges||[]).find(x=>listGuardKey(x.ip)===key);
+      if (!waiting) return answer({error:"That range is not waiting for review."},409);
+      ranges[key]={ip:waiting.ip,feed:waiting.feed,at:Date.now()};
+    } else if (ranges[key]) delete ranges[key]; else return answer({error:"That range is not approved."},409);
+    await env.INTEL.put(WIDE_APPROVALS_KEY,JSON.stringify({ranges}));
+    return answer({range:body.range,approved:body.approve,state:body.approve?"approved; added at the next list update":"approval withdrawn; it stays on the list only while already there"});
+  }
   if (url.pathname === "/api/shadow-policy" && request.method === "GET") return Response.json(await shadowPolicySummary(env), { headers:{"cache-control":"no-store"} });
   if (url.pathname === "/api/incidents" && request.method === "GET") {
     try { return Response.json(await readAttackIncidents(env),{headers:{"cache-control":"no-store"}}); }
@@ -4411,7 +4432,8 @@ async function dashboard(request, env, ctx) {
     return Response.json(await explainAttackIncident(env,incident),{headers:{"cache-control":"no-store"}});
   }
   if (url.pathname === "/api/health" && request.method === "GET") {
-    const [meta, sync, learning, lastAlert, feedStatus] = await Promise.all(["meta","waf_sync","learn:last","alert:last","status"].map(k => kvJson(env,k,null)));
+    const [meta, sync, learning, lastAlert, feedStatus, wideApprovals] = await Promise.all(["meta","waf_sync","learn:last","alert:last","status",WIDE_APPROVALS_KEY].map(k => kvJson(env,k,null)));
+    const rangeView = x => { const ip = String(x?.ip || ""), k = listGuardKey(ip); return k ? { range: ip, feed: String(x.feed || "").slice(0, 40), addresses: k.startsWith("4:") ? 2 ** (32 - Number(k.split("/").at(-1))) : null } : null; };
     const shrinkHeld = Object.entries(feedStatus || {}).filter(([, f]) => f && Number(f.shrinkHolds) > 0).map(([id, f]) => String(f.name || id).slice(0, 60)).slice(0, 10);
     const stale = at => !at || Date.now() - at > 75 * 60000;
     const cfg = await kvJson(env,"cfg",{});
@@ -4421,8 +4443,10 @@ async function dashboard(request, env, ctx) {
       publicDetectorPausedUntil: Number(cfg.detectorOff?.["play.scotthome.xyz"]) > Date.now() ? Number(cfg.detectorOff["play.scotthome.xyz"]) : null,
       feed: meta ? { at: meta.builtAt, live: meta.live, total: meta.feeds, stale: stale(meta.builtAt), shrinkHeld } : null,
       sync: sync ? { at: sync.at, items: sync.items, ok: sync.ok === true, state: sync.state || "previous-run", delta: sync.delta ? { additions:sync.delta.additions, removals:sync.delta.removals, wideAdds:sync.delta.wideAdds,
-        heldAdds:Number(sync.delta.heldAdds)||0, heldRemovals:Number(sync.delta.heldRemovals)||0, heldWide:Number(sync.delta.heldWide)||0, budgeted:sync.delta.budgeted === true } : null, stale: stale(sync.at), atCapacity: sync.items >= WAF_LIST_MAX,
-        rollbackAt: Number(sync.rollbackAt) || null } : null,
+        heldAdds:Number(sync.delta.heldAdds)||0, heldRemovals:Number(sync.delta.heldRemovals)||0, heldWide:Number(sync.delta.heldWide)||0, budgeted:sync.delta.budgeted === true,
+        wideRanges:(Array.isArray(sync.delta.wideRanges)?sync.delta.wideRanges:[]).slice(0,WIDE_REVIEW_MAX).map(rangeView).filter(Boolean) } : null, stale: stale(sync.at), atCapacity: sync.items >= WAF_LIST_MAX,
+        rollbackAt: Number(sync.rollbackAt) || null,
+        approvedWide: Object.values(wideApprovals?.ranges || {}).slice(0,WIDE_REVIEW_MAX).map(x => ({ ...rangeView(x), at: Number(x.at) || null })).filter(x => x.range) } : null,
       learning: learning ? { at: learning.at, ips: learning.badIps, networks: learning.badNets, stale: stale(learning.at), evidenceAvailable: learning.evidenceAvailable === true, coverage: learning.coverage, expectedZones: learning.expectedZones } : null
     }, { headers: { "cache-control": "no-store" } });
   }
@@ -4514,7 +4538,7 @@ async function dashboard(request, env, ctx) {
   }
   let page = DASH;
   if (url.pathname !== "/classic") page = (await loadDashCC(env)) || DASH;
-  const healthWidget = "<script>(function dashboardHealthCard(){const panel=document.createElement(\"section\"),h=document.createElement(\"strong\"),status=document.createElement(\"p\");h.textContent=\"Threat Gateway health\";status.setAttribute(\"role\",\"status\");status.textContent=\"Checking feed and sync status…\";panel.append(h,status);panel.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px;font:inherit\";document.body.prepend(panel);const ts=(v)=>v?new Date(v).toLocaleString():\"not reported\";const item=(text)=>{const p=document.createElement(\"div\");p.textContent=text;panel.append(p)};const a=new AbortController(),tid=setTimeout(()=>a.abort(),6000);fetch(\"/api/health\",{credentials:\"same-origin\",signal:a.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json()}).then(d=>{status.textContent=\"Learning is observe-only. Candidate counts aren’t live blocks.\";item(d.feed?\"Threat feeds: \"+d.feed.live+\"/\"+d.feed.total+\" current at last refresh · \"+ts(d.feed.at)+(d.feed.stale?\" (status stale)\":\"\")+(d.feed.shrinkHeld&&d.feed.shrinkHeld.length?\" · keeping last good copy of \"+d.feed.shrinkHeld.join(\", \")+\" (list shrank sharply)\":\"\"):\"Threat feeds: status unavailable\");item(d.sync?\"WAF sync: \"+({\"verified-unchanged\":\"up to date\",applied:\"last change applied\",submitted:\"change sent, waiting for Cloudflare\",held:\"change held for review, list unchanged\",failed:\"last update failed, list unchanged\"}[d.sync.state]||(d.sync.ok?\"last operation reported OK\":\"last operation not confirmed\"))+(d.sync.items!=null?\" · \"+d.sync.items+\" entries\":\"\")+\" · \"+ts(d.sync.at)+(d.sync.stale?\" (status stale)\":\"\")+(d.sync.atCapacity?\" · configured capacity reached\":\"\")+(d.sync.delta&&(d.sync.delta.heldAdds||d.sync.delta.heldRemovals)?\" · waiting for a second run to confirm \"+d.sync.delta.heldAdds+\" additions and \"+d.sync.delta.heldRemovals+\" removals\":\"\")+(d.sync.delta&&d.sync.delta.budgeted?\" · moving in small steps\":\"\")+(d.sync.delta&&d.sync.delta.heldWide?\" · \"+d.sync.delta.heldWide+\" broad ranges wait for review\":\"\"):\"WAF sync: status unavailable\");item(d.learning&&d.learning.evidenceAvailable?\"Shadow candidates: \"+d.learning.ips+\" IPs, \"+d.learning.networks+\" networks · \"+ts(d.learning.at)+(d.learning.stale?\" (status stale)\":\"\"):\"Shadow candidates: managed WAF evidence unavailable\")}).catch(()=>{status.textContent=\"Health status unavailable. This does not mean there were zero events.\"}).finally(()=>clearTimeout(tid));})();</script>";
+  const healthWidget = "<script>(function dashboardHealthCard(){const panel=document.createElement(\"section\"),h=document.createElement(\"strong\"),status=document.createElement(\"p\");h.textContent=\"Threat Gateway health\";status.setAttribute(\"role\",\"status\");status.textContent=\"Checking feed and sync status…\";panel.append(h,status);panel.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px;font:inherit\";document.body.prepend(panel);const ts=(v)=>v?new Date(v).toLocaleString():\"not reported\";const item=(text)=>{const p=document.createElement(\"div\");p.textContent=text;panel.append(p)};const a=new AbortController(),tid=setTimeout(()=>a.abort(),6000);fetch(\"/api/health\",{credentials:\"same-origin\",signal:a.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json()}).then(d=>{status.textContent=\"Learning is observe-only. Candidate counts aren’t live blocks.\";item(d.feed?\"Threat feeds: \"+d.feed.live+\"/\"+d.feed.total+\" current at last refresh · \"+ts(d.feed.at)+(d.feed.stale?\" (status stale)\":\"\")+(d.feed.shrinkHeld&&d.feed.shrinkHeld.length?\" · keeping last good copy of \"+d.feed.shrinkHeld.join(\", \")+\" (list shrank sharply)\":\"\"):\"Threat feeds: status unavailable\");item(d.sync?\"WAF sync: \"+({\"verified-unchanged\":\"up to date\",applied:\"last change applied\",submitted:\"change sent, waiting for Cloudflare\",held:\"change held for review, list unchanged\",failed:\"last update failed, list unchanged\"}[d.sync.state]||(d.sync.ok?\"last operation reported OK\":\"last operation not confirmed\"))+(d.sync.items!=null?\" · \"+d.sync.items+\" entries\":\"\")+\" · \"+ts(d.sync.at)+(d.sync.stale?\" (status stale)\":\"\")+(d.sync.atCapacity?\" · configured capacity reached\":\"\")+(d.sync.delta&&(d.sync.delta.heldAdds||d.sync.delta.heldRemovals)?\" · waiting for a second run to confirm \"+d.sync.delta.heldAdds+\" additions and \"+d.sync.delta.heldRemovals+\" removals\":\"\")+(d.sync.delta&&d.sync.delta.budgeted?\" · moving in small steps\":\"\")+(d.sync.delta&&d.sync.delta.heldWide?\" · \"+d.sync.delta.heldWide+\" broad ranges wait for review\":\"\"):\"WAF sync: status unavailable\");const wide=(d.sync&&d.sync.delta&&d.sync.delta.wideRanges)||[],ok=(d.sync&&d.sync.approvedWide)||[];if(wide.length||ok.length){const box=document.createElement(\"div\");box.style.cssText=\"margin:6px 0 6px 12px\";panel.append(box);const row=(r,label,approve)=>{const line=document.createElement(\"div\"),text=document.createElement(\"span\");text.textContent=r.range+\" · \"+(r.feed||\"feed\")+(r.addresses?\" · about \"+r.addresses.toLocaleString()+\" addresses\":\"\")+\" · \"+label;line.append(text);if(d.canOperate){const b=document.createElement(\"button\");b.type=\"button\";b.textContent=approve?\"Approve\":\"Withdraw\";b.style.marginLeft=\"8px\";b.onclick=async()=>{if(approve&&!confirm(\"Add \"+r.range+\" to the Cloudflare firewall list? Every address in it will be blocked at the edge.\"))return;b.disabled=true;try{const x=await fetch(\"/api/waf/approve-wide\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({range:r.range,approve})});const j=await x.json();if(!x.ok)throw Error(j.error||\"HTTP \"+x.status);text.textContent=r.range+\" · \"+j.state}catch(e){text.textContent=r.range+\" · could not save: \"+e.message;b.disabled=false}};line.append(b)}box.append(line)};for(const r of wide)row(r,\"waits for review\",true);for(const r of ok)row(r,\"approved\",false)}item(d.learning&&d.learning.evidenceAvailable?\"Shadow candidates: \"+d.learning.ips+\" IPs, \"+d.learning.networks+\" networks · \"+ts(d.learning.at)+(d.learning.stale?\" (status stale)\":\"\"):\"Shadow candidates: managed WAF evidence unavailable\")}).catch(()=>{status.textContent=\"Health status unavailable. This does not mean there were zero events.\"}).finally(()=>clearTimeout(tid));})();</script>";
   const end = page.lastIndexOf("</body>");
   if (end !== -1) page = page.slice(0,end) + ATTACK_INTELLIGENCE_PANEL + INTELLIGENCE_PANEL + KEY_TEST_PANEL + healthWidget + "<script>(function controlsPanel(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const h=document.createElement(\"strong\");h.textContent=\"Public app protection controls\";p.append(h);const status=document.createElement(\"p\");status.setAttribute(\"role\",\"status\");status.textContent=\"Checking…\";p.append(status);document.body.prepend(p);const button=(label,n)=>{const b=document.createElement(\"button\");b.type=\"button\";b.textContent=label;b.onclick=async()=>{if(n && !confirm(\"Pause only the custom Worker scanner for the public app for 15 minutes? Cloudflare edge settings are unchanged.\"))return;try{b.disabled=true;const r=await fetch(\"/api/detector-pause\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({host:\"play.scotthome.xyz\",minutes:n})});if(!r.ok)throw Error(\"HTTP \"+r.status);const j=await r.json();status.textContent=j.resumeAt?\"Pause saved through \"+new Date(j.resumeAt).toLocaleTimeString()+\". Cloudflare edge settings are unchanged.\":\"Resume saved. Cloudflare edge settings are unchanged.\";}catch(e){status.textContent=\"Could not save: \"+e.message;}finally{b.disabled=false}};p.append(b);};fetch(\"/api/health\",{credentials:\"same-origin\"}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(j=>{const date=j.publicDetectorPausedUntil;status.textContent=(date?\"Custom scanner pause recorded until \"+new Date(date).toLocaleTimeString()+\".\":\"No custom scan pause recorded.\")+\" Edge list: \"+(j.sync?.state||\"not reported\")+\".\";if(j.lastAlert)status.textContent+=\" Last alert: \"+j.lastAlert.state+\" on \"+j.lastAlert.host+\".\";if(j.canOperate){button(\"Pause custom scanner for 15 min\",15);button(\"Resume scanner\",0);}}).catch(()=>{status.textContent=\"Control status unavailable.\"});})();</script>" + "<script>(function shadowCard(){const p=document.createElement(\"section\");p.style.cssText=\"margin:12px;padding:12px;border:1px solid currentColor;border-radius:8px\";const line=(v,tag=\"div\")=>{const n=document.createElement(tag);n.textContent=v;p.append(n);return n;};line(\"Shadow policy comparison\",\"strong\");const status=line(\"Loading…\");status.setAttribute(\"role\",\"status\");document.body.append(p);const label={\"public-play\":\"Music app\",\"machine\":\"API / webhook\",\"browser\":\"Browser pages\",\"background\":\"Background requests\",\"asset\":\"Static assets\"};const timer=new AbortController(),job=setTimeout(()=>timer.abort(),6000);fetch(\"/api/shadow-policy\",{credentials:\"same-origin\",signal:timer.signal}).then(r=>{if(!r.ok)throw Error(\"HTTP \"+r.status);return r.json();}).then(d=>{if(!d.available){status.textContent=\"Data unavailable. The proposed policy is not enforcing.\";return;}const rows=d.rows||[];if(!rows.length){status.textContent=\"No comparable requests recorded yet. No production decisions changed.\";return;}const n=rows.reduce((s,r)=>s+Number(r.n||0),0),diff=rows.filter(r=>r.live!==r.proposed);status.textContent=\"Latest 24 hours · Worker-scored requests only · \"+n.toLocaleString()+\" estimated observations\"+(d.capped?\" · partial\":\"\")+\". Excludes requests stopped at the edge and fast-path traffic.\";const details=document.createElement(\"details\");const summary=document.createElement(\"summary\");summary.textContent=diff.length?\"Show proposal differences\":\"No differences in the observed data\";details.append(summary);for(const r of diff.slice(0,10)){const el=document.createElement(\"div\");el.textContent=(label[r.profile]||r.profile)+\" · \"+r.live+\" → \"+r.proposed+\" · \"+r.reason.replace(/-/g,\" \")+\" · \"+Number(r.n).toLocaleString();details.append(el);}p.append(details);}).catch(()=>{status.textContent=\"Comparison unavailable; no production decisions changed.\"}).finally(()=>clearTimeout(job));})();</script>" + LAYOUT_PANEL + page.slice(end);
   return new Response(page, { headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
