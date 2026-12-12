@@ -764,12 +764,29 @@ function inspectJsonValues(value) {
   return { suspicious };
 }
 
-async function inspectRequest(request) {
+// Bodies a signed-in person's apps send that the text inspector cannot read: uploads, protobuf and gRPC calls
+// (Memos), compressed or very large posts. Access has already proved who sent them, so they reach the app unread.
+function signedInUnreadableBody(request) {
+  const encoding = (request.headers.get("content-encoding") || "").trim().toLowerCase();
+  if (encoding && encoding !== "identity") return true;
+  const length = request.headers.get("content-length");
+  if (length !== null && /^\d+$/.test(length) && Number(length) > INSPECTION_BODY_BYTES) return true;
+  const media = (request.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
+  if (!media) return false;
+  const readable = media === "application/json" || /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(media) ||
+    media === "application/x-www-form-urlencoded" || media === "multipart/form-data" || /^text\/[a-z0-9!#$&^_.+-]+$/.test(media);
+  return !readable;
+}
+
+async function inspectRequest(request, { signedIn = false } = {}) {
   const evidence = requestEvidence(new URL(request.url), request.method);
   const reject = (status, reason) => ({ request, evidence, coverage: "rejected:" + reason, rejectStatus: status, rejectReason: reason });
   if (evidence.urlTooLong) { cancelInspectionBody(request); return reject(414, "url-too-long"); }
   if ((request.method === "GET" || request.method === "HEAD") && request.body) {
     cancelInspectionBody(request); return reject(400, "body-on-read-method");
+  }
+  if (signedIn && request.body && signedInUnreadableBody(request)) {
+    return { request, evidence, coverage: "url-complete;body-unread-signed-in", rejectStatus: 0, rejectReason: "" };
   }
   const encoding = (request.headers.get("content-encoding") || "").trim().toLowerCase();
   if (encoding && encoding !== "identity") { cancelInspectionBody(request); return reject(415, "unsupported-content-encoding"); }
@@ -1262,7 +1279,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v14";
+const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v15";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
@@ -4761,7 +4778,7 @@ const gateway = {
     if (url.pathname === "/__gw/verify" && request.method === "POST") return verify(request, env, ip, ctx);
     if (url.pathname === "/__gw/human" && request.method === "POST") return humanBeacon(request, env, ip, ctx);
 
-    const inspection = await inspectRequest(request);
+    const inspection = await inspectRequest(request, { signedIn: accessGuest });
     if (inspection.rejectStatus) {
       recordGatewayControlEvent(request, env, ctx, "reject", inspection.rejectStatus, inspection.rejectReason, {
         coverage_code: inspection.coverage
