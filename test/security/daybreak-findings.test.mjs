@@ -185,3 +185,19 @@ test('dashboard quota gives fresh IP lookups a tighter and shared daily limit',a
   assert.equal(await limiter.reserveDashboard('someone','/api/ip',true),false);
   assert.equal(await limiter.reserveDashboard('someone','/api/ip',false),true);
 });
+
+test('workflows run with least privilege, pinned actions and a main-only release',async()=>{
+  const {readdir}=await import('node:fs/promises');
+  const dirUrl=new URL('../../.github/workflows/',import.meta.url),files=await readdir(dirUrl);
+  for(const f of files){
+    const y=await readFile(new URL(f,dirUrl),'utf8');
+    assert.match(y,/^permissions:\n  contents: read$/m,f+' needs top-level read-only permissions');
+    for(const m of y.matchAll(/uses:\s*([^\s#]+)/g)) assert.match(m[1],/@[0-9a-f]{40}$/,f+' pins '+m[1]);
+    assert.doesNotMatch(y,/^    env:\n      CLOUDFLARE_API_TOKEN/m,f+' exposes the deploy token to every step');
+  }
+  const release=await readFile(new URL('release.yml',dirUrl),'utf8');
+  assert.match(release,/if: github\.ref == 'refs\/heads\/main'/);
+  assert(release.indexOf('Verify the reviewed main revision')<release.indexOf('Apply database migrations'));
+  assert(release.indexOf('Verify the reviewed main revision')<release.indexOf('npm ci'));
+  assert.match(await readFile(new URL('health.yml',dirUrl),'utf8'),/CLOUDFLARE_HEALTH_READ_TOKEN/);
+});

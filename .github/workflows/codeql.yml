@@ -64,7 +64,7 @@ jobs:
           echo "CodeQL findings: $total" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.runs[].results[] | "- \(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "${files[@]}" >> "$GITHUB_STEP_SUMMARY"
           # One annotation with the whole list, so the findings can be read from the check run as well as the summary.
-          list=$(jq -r '.runs[].results[] | "\(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "${files[@]}" | head -200)
+          list=$(jq -r '.runs[].results[] | "\(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "${files[@]}" | awk 'NR<=200')
           if [ -n "$list" ]; then
             printf '::notice title=CodeQL found %s::%s\n' "$total" "$(printf '%s' "$list" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')"
           fi
