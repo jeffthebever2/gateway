@@ -246,7 +246,7 @@ try {
   });
 
   await test('configured verification rejects every invalid cookie secret before Turnstile or origin', async () => {
-    for (const [label, secret] of invalidSecrets) {
+    for (const [, secret] of invalidSecrets) {
       const mod = await loadModule(); const f = fixture(); f.env.COOKIE_SECRET = secret;
       const res = await invoke(mod, f, verifyRequest());
       assertLocalFailure(f, res);

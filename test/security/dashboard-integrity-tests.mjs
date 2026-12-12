@@ -82,7 +82,7 @@ function request(route = '/') {
 }
 
 function compileScriptsOnly(html) {
-  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\b[^>]*>/gi)]
     .filter(m => !/\bsrc=/.test(m[1]) && !/application\/ld\+json|application\/json/.test(m[1]));
   assert.ok(scripts.length > 0, 'Rendered dashboard should contain scripts');
   scripts.forEach((m, i) => new vm.Script(m[2], { filename: `dashboard-script-${i}.js` }));

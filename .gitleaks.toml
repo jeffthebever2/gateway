@@ -1,0 +1,14 @@
+# Gitleaks settings for the CI secret scan. The default rules stay on; these lines only allow known false positives.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Cloudflare Access audience tag: a public identifier sent in every Access token, not a secret"
+regexTarget = "line"
+regexes = ['''ACCESS_AUD"?\s*[:=]''']
+
+[[allowlists]]
+description = "Test fixture that imitates a provider's error message"
+regexTarget = "line"
+paths = ['''^test/''']
+regexes = ['''Incorrect API key provided''']
