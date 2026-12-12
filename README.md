@@ -138,7 +138,10 @@ trust boundary; cross-zone service callers need an explicit authenticated integr
 
 - **Operator session.** A request carrying a valid Cloudflare Access token (RS256, signed by the team issuer, not
   expired) whose email is `OPERATOR_EMAIL` goes straight to the origin without scoring, body inspection or the
-  country rule. Any Access app audience counts. Trap hosts and manual block overrides still apply. A verified
+  country rule. The token must be for the Access application that protects that hostname (its audience tag): a
+  token from another app, or one added to a request to a public site, earns nothing. The built-in map is
+  `ACCESS_APPS` in `src/worker.js`; a new Access app can be added without a deploy in KV `config:access-apps` as
+  `{ "host.example": ["<audience tag>"] }`. Trap hosts and manual block overrides still apply. A verified
   session also marks the address as the operator's and lifts an automatic block on it, and automatic blocks are
   never learned for an operator address. Before this, the gateway blocked the operator's own editor, websocket and
   upload traffic as "unverified non-navigation" requests and then spread an automatic block across every site.
@@ -150,11 +153,36 @@ trust boundary; cross-zone service callers need an explicit authenticated integr
 - **US-only.** Normal hosts serve only visitors whose Cloudflare country is in `cfg.allowCountries` (default `US`).
   Trap hosts stay open to everyone, and certificate validation is exempt. Set `cfg.countryPolicy` to `"off"` to
   disable it. Country blocks are logged as policy blocks, so clean foreign visitors do not trigger attack mode.
-- **VPN, proxy and Tor.** A hit on an anonymizer feed adds 25 threat points (enough for a check on its own), and a
-  browser on a datacenter network adds 15 automation points on page views.
+- **VPN, proxy and Tor.** A hit on any anonymizer feed adds 25 threat points (enough for a check on its own), 35
+  with a probe or a write request. It is counted once, however many anonymizer lists carry the address, and those
+  lists do not also count towards the general reputation hint. A browser on a datacenter network adds 15
+  automation points on page views.
 - **Overnight strict mode.** From 00:00 to 07:00 operator time, visitors without clearance are handled at attack
-  mode level 0: anything worth a check is blocked and borderline page views are checked. `cfg.night` takes
-  `{ "off": true }` or whole-hour `start` and `end` values.
+  mode level 0: anything worth a check is blocked and borderline page views are checked. A page view whose score
+  rests only on where it connects from (VPN, iCloud Private Relay, datacenter, listed network) gets a check rather
+  than a block. `cfg.night` takes `{ "off": true }` or whole-hour `start` and `end` values.
+- **No false positives on ordinary traffic.** `test/legit-traffic-day.test.mjs` and
+  `test/legit-traffic-night.test.mjs` replay real browser sessions (Chrome, Safari on iPhone over cellular, a school
+  Chromebook, Firefox, Edge, Brave, in-app browsers, SPA chunks, media ranges, forms, JSON APIs, refreshes, typos,
+  websockets). Any of them being blocked fails CI.
+
+## Attack mode, firewall list and telemetry limits
+
+- **Attack mode** counts attacking networks (an IPv4 address or an IPv6 /64), each worth at most 10 requests, over
+  30 minutes. Level 1 needs 20 networks or 120 weighted requests; level 2 (every site, all cloud clients blocked)
+  needs 45 networks or 300 weighted requests from at least five different providers.
+- **Firewall list sync** (`WAF_LIST_ID`) only changes the Cloudflare list when the feeds are fresh, the change is
+  within its budget and adds no broad range. A feed address is added only after two consecutive runs propose it and
+  removed only after two consecutive runs drop it. Before each change, the previous list is saved in KV
+  `waf_sync:rollback` (see the runbook).
+- **Feed shrinkage.** A feed that suddenly loses more than 60% of its addresses (85% for lists that swing a lot) is
+  held and its last good copy is used, for up to four runs (two hours). If the smaller list keeps coming back, it is
+  accepted.
+- **D1 telemetry** keeps every row up to 30 per network and 400 overall per minute in each Worker instance. Beyond
+  that it keeps a weighted sample (1 in 10, then 1 in 100) whose `weight` column stands for the dropped rows. Analytics
+  Engine still records every request.
+- **Storage errors.** If a KV read fails, automatic blocks, block overrides and confirmed bad reputation that the
+  instance already knew about stay in force. Nothing new is blocked because of an error.
 
 ## Behaviour on failure
 

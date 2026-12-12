@@ -83,6 +83,7 @@ function applyConfig(env) {
   if (env.ZONE_IDS) CF_ZONE_IDS = list(env.ZONE_IDS);
   if (env.ACCESS_ISSUER) ACCESS_ISSUER = String(env.ACCESS_ISSUER);
   if (env.ACCESS_AUD) ACCESS_AUD = String(env.ACCESS_AUD);
+  if (env.ACCESS_APPS) { try { ACCESS_APPS = normalizeAccessApps(JSON.parse(String(env.ACCESS_APPS))); } catch { console.error("ACCESS_APPS is not valid JSON; using the built-in map"); } }
 }
 const AE_DATASET = "threat_gateway_requests";
 const HUMAN_TTL = 24 * 3600;
@@ -365,6 +366,9 @@ async function boundedFeedText(response, max = FEED_MAX_BYTES) {
   if (!bytes) throw Error("feed exceeds byte limit");
   return new TextDecoder().decode(bytes);
 }
+const SHRINK_MAX_HOLDS = 4;
+// Lists that legitimately swing in size from one download to the next.
+const CHURNY_FEEDS = new Set(["threatfox", "firehol_abusers_1d", "isc_top", "open_proxies", "brute_force", "blocklist_de", "bl_apache", "bl_bots", "bl_login", "cins"]);
 function validateFeedCandidate(parsed, previous, oldV4, oldV6, limits = {}) {
   const arr=parsed.v4, v6=parsed.v6, { maxBlock = 65536, maxIps = 4000000, minBits = 32 } = limits;
   if (arr.length/2 > 50000 || v6.length > 50000) throw Error("feed has too many ranges");
@@ -376,6 +380,12 @@ function validateFeedCandidate(parsed, previous, oldV4, oldV6, limits = {}) {
   }
   if (ips>maxIps || v6.some(r=>r.bits<minBits)) throw Error("feed exceeds address-space limit");
   if (Number(previous?.ips)>0 && ips>Math.max(Number(previous.ips)*2, Number(previous.ips)+65536)) throw Error("feed growth requires review");
+  // A list that suddenly loses most of its addresses (a broken or tampered download) would quietly stop protecting
+  // against them. Keep the last good copy for a few runs; if the smaller list keeps coming back, accept it.
+  const floor = Number.isFinite(limits.shrinkFloor) ? limits.shrinkFloor : 0.4;
+  if (Number(previous?.ips)>=1000 && ips<Number(previous.ips)*floor && (Number(previous?.shrinkHolds)||0)<SHRINK_MAX_HOLDS) {
+    const e=Error("feed shrank sharply; keeping the last good copy"); e.shrink=true; throw e;
+  }
   if (oldV4 && oldV4.length%2===0 && oldV4.length) {
     let uncovered=0,j=0;
     for (let i=0;i<arr.length;i+=2) {
@@ -434,7 +444,7 @@ async function updateFeeds(env) {
       const v6 = parsed.v6;
       if (arr.length === 0 && v6.length === 0) throw new Error("parsed 0 ranges");
       const [oldRaw,oldV6]=await Promise.all([env.INTEL.get("feed:"+f.id,"arrayBuffer").catch(()=>null),env.INTEL.get("feed6:"+f.id,"json").catch(()=>null)]);
-      const ips = validateFeedCandidate(parsed, prev[f.id], oldRaw && oldRaw.byteLength%8===0 ? new Uint32Array(oldRaw):null,oldV6,f.limits);
+      const ips = validateFeedCandidate(parsed, prev[f.id], oldRaw && oldRaw.byteLength%8===0 ? new Uint32Array(oldRaw):null,oldV6,{ ...(f.limits || {}), shrinkFloor: CHURNY_FEEDS.has(f.id) ? 0.15 : 0.4 });
       perFeed[bit] = { v4: arr, v6 };
       // Most lists are unchanged between runs; skipping those writes saves KV usage.
       if (!sameWords(oldRaw, arr)) await env.INTEL.put("feed:" + f.id, arr.buffer);
@@ -444,8 +454,10 @@ async function updateFeeds(env) {
       const old = await env.INTEL.get("feed:" + f.id, "arrayBuffer").catch(() => null);
       const old6 = await env.INTEL.get("feed6:" + f.id, "json").catch(() => []);
       const previousAt = Number(prev[f.id]?.fetchedAt);
-      if (old && old.byteLength % 8 === 0 && previousAt && Date.now()-previousAt<INDEX_MAX_AGE_MS) perFeed[bit] = { v4: new Uint32Array(old), v6: old6 || [] };
-      status[f.id] = { ...(prev[f.id] || {}), name: f.name, cat: f.cat, weight: f.w, ok: false, stale: !!perFeed[bit], error: String(e.message || e).slice(0, 120), failedAt: Date.now() };
+      const keepFor = e && e.shrink ? (SHRINK_MAX_HOLDS + 2) * 30 * 60e3 : INDEX_MAX_AGE_MS;
+      if (old && old.byteLength % 8 === 0 && previousAt && Date.now()-previousAt<keepFor) perFeed[bit] = { v4: new Uint32Array(old), v6: old6 || [] };
+      status[f.id] = { ...(prev[f.id] || {}), name: f.name, cat: f.cat, weight: f.w, ok: false, stale: !!perFeed[bit], error: String(e.message || e).slice(0, 120), failedAt: Date.now(),
+        shrinkHolds: e && e.shrink ? (Number(prev[f.id]?.shrinkHolds) || 0) + 1 : 0 };
     }
   }));
   await updateAsnDrop(env).catch((e) => console.error("ASN list refresh failed", e && e.message));
@@ -839,11 +851,15 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
   const ib = identityBehavior || {};
   const reasons = [];
   let threat = 0, automation = 0, behaviorScore = 0, evidence = 0;
-  const add = (track, n, why) => {
+  // Points that only describe where a request comes from (a VPN, a datacenter, a listed network). They justify a check,
+  // never a block on their own: iCloud Private Relay and ordinary VPN users look exactly like this.
+  const net = { threat: 0, automation: 0, behavior: 0 };
+  const add = (track, n, why, network = false) => {
     if (!n) return;
     if (track === "threat") threat += n;
     else if (track === "automation") automation += n;
     else behaviorScore += n;
+    if (network) net[track === "threat" || track === "automation" ? track : "behavior"] += n;
     reasons.push(track + ":" + why + " +" + n);
     evidence++;
   };
@@ -858,16 +874,20 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
   const feedHits = [];
   const asnListed = !!index?.asns?.has(Number(request.cf?.asn));
   if (mask || asnListed) {
-    let strongest=0;
-    if (asnListed) { strongest=ASN_DROP.w; feedHits.push(ASN_DROP); reasons.push("feed:"+ASN_DROP.id); }
-    FEEDS.forEach((f,bit)=>{if(mask&(2**bit)){ strongest=Math.max(strongest,Math.round(f.w*(TUNE[f.id]||1))); feedHits.push(f); reasons.push("feed:"+f.id); }});
+    if (asnListed) { feedHits.push(ASN_DROP); reasons.push("feed:"+ASN_DROP.id); }
+    FEEDS.forEach((f,bit)=>{if(mask&(2**bit)){ feedHits.push(f); reasons.push("feed:"+f.id); }});
+    // Anonymizer lists are scored once, by the VPN, proxy or Tor rule below. Counting them here as well would let a
+    // single fact (the visitor uses a VPN) add up two or three times.
+    const anonymizerRule = !verifiedBot && feedHits.some((f) => f.cat === "anonymizer");
+    const hintHits = anonymizerRule ? feedHits.filter((f) => f.cat !== "anonymizer") : feedHits;
+    const strongest = hintHits.reduce((m, f) => Math.max(m, f === ASN_DROP ? ASN_DROP.w : Math.round(f.w * (TUNE[f.id] || 1))), 0);
     // A single supplier cannot force a challenge for an otherwise clean visitor.
-    add("threat", feedHits.length === 1 ? 10 : Math.min(45, strongest + 5 * (feedHits.length - 1)), "scheduled reputation hint, not independent proof");
+    if (hintHits.length) add("threat", hintHits.length === 1 ? 10 : Math.min(45, strongest + 5 * (hintHits.length - 1)), "scheduled reputation hint, not independent proof", true);
   }
   const cloudOrigin = !verifiedBot && !!cf.asOrganization && HOSTING_RE.test(cf.asOrganization);
-  if (cloudOrigin) add("automation", 10, "cloud hosting (weak signal)");
+  if (cloudOrigin) add("automation", 10, "cloud hosting (weak signal)", true);
   // A page view from a datacenter with a desktop or phone browser name is a VPN, a proxy or a bot dressed as a browser.
-  if (cloudOrigin && !isAsset && /^Mozilla\/5\.0 /.test(ua) && !BOT_UA_RE.test(ua)) add("automation", 15, "browser on a datacenter network (likely VPN or proxy)");
+  if (cloudOrigin && !isAsset && /^Mozilla\/5\.0 /.test(ua) && !BOT_UA_RE.test(ua)) add("automation", 15, "browser on a datacenter network (likely VPN or proxy)", true);
   const rawBotScore = Number(bm.score);
   const botScore = Number.isInteger(rawBotScore) && rawBotScore >= 1 && rawBotScore <= 99 ? rawBotScore : null;
   if (Number.isFinite(botScore) && !verifiedBot) {
@@ -895,13 +915,17 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
     const cats = new Set(feedHits.map((f) => f.cat));
     const hostile = observed.suspicious;
     const attackerCat = ["attackers", "brute force", "abusers", "scanners", "compromised hosts", "botnet C2", "malware IOCs", "hijacked networks", "aggregate"].some((c) => cats.has(c));
+    const otherCats = [...cats].filter((c) => c !== "anonymizer");
     if (hostile && attackerCat) add("threat", 25, "listed attacker probing: " + Array.from(cats).join("/"));
-    else if (hostile) add("threat", 15, "listed network probing");
+    else if (hostile && otherCats.length) add("threat", 15, "listed network probing");
     if (/login|admin|auth|signin|wp-|xmlrpc|ssh|ftp/i.test(reqUrl.pathname) && (cats.has("brute force") || cats.has("attackers"))) add("threat", 20, "brute-force source on login path");
     if (method === "POST" && cats.has("spam bots")) add("threat", 20, "spam source posting");
-    if (cats.has("anonymizer") && (hostile || (method !== "GET" && method !== "HEAD"))) add("threat", 15, "anonymizer with hostile or write request");
-    // Nobody legitimate reaches these sites through a VPN, open proxy or Tor: enough on its own to require a check.
-    if (cats.has("anonymizer") && !verifiedBot) add("threat", 25, "VPN, proxy or Tor network");
+    // Nobody legitimate reaches these sites through a VPN, open proxy or Tor: enough on its own to require a check,
+    // and scored once however many anonymizer lists carry the address.
+    if (cats.has("anonymizer") && !verifiedBot) {
+      if (hostile || (method !== "GET" && method !== "HEAD")) add("threat", 35, "VPN, proxy or Tor network with a hostile or write request");
+      else add("threat", 25, "VPN, proxy or Tor network", true);
+    }
   }
   if (probeCurrent) add("threat", 45, "probe path");
   if (exploitCurrent) add("threat", 45, "exploit-like path");
@@ -964,6 +988,8 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
   if (human && !botPolicy.blocked && automation > 0) { const cut = Math.min(20, automation); automation -= cut; reasons.push("automation:verified human browser -" + cut); }
   const tr = [threat, automation, behaviorScore].sort((a, b) => b - a);
   let total = tr[0] + tr[1] * 0.5 + tr[2] * 0.25;
+  const tn = [Math.max(0, threat - net.threat), Math.max(0, automation - net.automation), Math.max(0, behaviorScore - net.behavior)].sort((a, b) => b - a);
+  const nonNetworkScore = Math.min(100, Math.round(tn[0] + tn[1] * 0.5 + tn[2] * 0.25));
   const hardBlock = (probeCurrent || exploitCurrent) && b.distinctProbes >= 3 && threat >= 45;
   const directAttack = (probeCurrent || exploitCurrent) && (b.distinctProbes >= 2 || (probeCurrent && exploitCurrent));
   if (!hardBlock && !directAttack && !botPolicy.blocked) total = Math.min(total, BLOCK_AT - 1);
@@ -981,7 +1007,7 @@ function score(request, ip, index, isAsset, behavior, cachedIntel, identityBehav
     (b.distinctProbes >= 2 || b.distinctMissing >= 6 ? 25 : 0) +
     (botScore !== null && botScore < 30 ? 10 : 0) +
     (behaviorScore >= 30 ? 10 : 0)) : 0;
-  return { score: total, policyBlock:botPolicy.blocked, scannerFeed:feedHits.some(f=>f.id==="mass_scanner_cidr"), threatScore: Math.min(100, Math.round(threat)), automationScore: Math.min(100, Math.round(automation)), behaviorScore: Math.min(100, Math.round(behaviorScore)), confidence, reasons, hardBlock, botScore, ja4: String(bm.ja4 || ""), detectionIds };
+  return { score: total, nonNetworkScore, policyBlock:botPolicy.blocked, scannerFeed:feedHits.some(f=>f.id==="mass_scanner_cidr"), threatScore: Math.min(100, Math.round(threat)), automationScore: Math.min(100, Math.round(automation)), behaviorScore: Math.min(100, Math.round(behaviorScore)), confidence, reasons, hardBlock, botScore, ja4: String(bm.ja4 || ""), detectionIds };
 }
 function shouldChallengeFlaggedBrowser(request, host, sc, isAsset, passed, human) {
   const cf=request.cf||{}, bot=cf.botManagement||{};
@@ -1300,6 +1326,27 @@ function d1Weight(ev) {
   if (ev.action === "allow" || ev.action === "pass" || ev.action === "decoy") return Math.random() < 1 / ALLOW_SAMPLE_EVERY ? ALLOW_SAMPLE_EVERY : 0;
   return 1;
 }
+// D1 keeps detailed rows; Analytics Engine already counts every request. A flood of blocked requests from one
+// network (or from many at once) is thinned to a weighted sample so it cannot exhaust D1 writes or storage.
+// Each kept row carries the weight of the rows it stands for, so totals stay approximately right.
+const D1_NET_PER_MIN = 30, D1_GLOBAL_PER_MIN = 400;
+const d1Budget = { minute: 0, global: 0, nets: new Map(), dropped: 0, sampled: 0, warned: 0 };
+function d1Admit(ip, now = Date.now(), rand = Math.random) {
+  const m = Math.floor(now / 60000);
+  if (d1Budget.minute !== m) {
+    if (d1Budget.dropped && d1Budget.warned !== d1Budget.minute) { d1Budget.warned = d1Budget.minute; console.warn("D1 telemetry thinned: " + d1Budget.dropped + " rows dropped, " + d1Budget.sampled + " weighted rows kept in one minute"); }
+    d1Budget.minute = m; d1Budget.global = 0; d1Budget.nets.clear(); d1Budget.dropped = 0; d1Budget.sampled = 0;
+  }
+  const key = autoKey(String(ip || "")) || "unknown";
+  const n = d1Budget.nets.size >= 5000 && !d1Budget.nets.has(key) ? D1_NET_PER_MIN * 10 + 1 : (d1Budget.nets.get(key) || 0) + 1;
+  if (d1Budget.nets.size < 5000 || d1Budget.nets.has(key)) d1Budget.nets.set(key, n);
+  const g = ++d1Budget.global;
+  let every = n > D1_NET_PER_MIN * 10 ? 100 : n > D1_NET_PER_MIN ? 10 : 1;
+  if (g > D1_GLOBAL_PER_MIN * 5) every = Math.max(every, 100); else if (g > D1_GLOBAL_PER_MIN) every = Math.max(every, 10);
+  if (every === 1) return 1;
+  if (rand() < 1 / every) { d1Budget.sampled++; return every; }
+  d1Budget.dropped++; return 0;
+}
 function logEvent(ctx, env, input) {
   let ev = normalizeTelemetry(input);
   if (ev.host === "play.scotthome.xyz") {
@@ -1318,7 +1365,9 @@ function logEvent(ctx, env, input) {
   if (!env.DB) return;
   const w = d1Weight(ev);
   if (!w) return;
-  ev = { ...ev, weight:w * (Number(ev.weight) || 1) };
+  const admitted = d1Admit(ev.ip);
+  if (!admitted) return;
+  ev = { ...ev, weight:w * admitted * (Number(ev.weight) || 1) };
   try {
     const columns = ["ts","ip","country","asn","asorg","host","path","ua","score","action","reasons","weight","city","region","region_code","continent","latitude","longitude","timezone","colo","verified_bot_category","tls_version","mitigation_source","method","status","threat_score","automation_score","behavior_score","confidence","fingerprint","bot_score","ja4","detection_ids","verified_bot","js_detection_passed","bot_tags","hdrs","detector_decision","delivery","origin_contacted","suspicious","coverage_code","policy_version","ray_id"];
     const values = columns.map((key) => { const v = key === "mitigation_source" ? ev.mitigationSource : ev[key]; return v === undefined ? null : v; });
@@ -1439,14 +1488,27 @@ async function syncWafList(env) {
       for(let k=0;k<arr.length && items.length<WAF_LIST_MAX;k+=2) for(const ip of rangeToCidrs(arr[k],arr[k+1])) added+=add(ip,"feed: "+id);
       feedCounts[id]=added;
     }
-    const d=listChangeGuard(live,items);
-    const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode([...seen].sort().join(","))))).map(x=>x.toString(16).padStart(2,"0")).join("").slice(0,16);
+    // Staging: a feed address joins the live list only after two consecutive runs propose it, and leaves only after
+    // two consecutive runs drop it, so one bad or tampered download cannot change the enforced list by itself.
+    const feedOwned=x=>/^feed: (spamhaus_drop|feodo|threatfox)$/.test(x.comment||"");
+    const L=new Map(live.filter(feedOwned).map(x=>[listGuardKey(x.ip),x]).filter(([k])=>k));
+    const C=new Map(items.filter(x=>/^feed: /.test(x.comment)).map(x=>[listGuardKey(x.ip),x]));
+    const prevProposal=await kvJson(env,"waf_sync:proposal",null);
+    const P=new Set(Array.isArray(prevProposal?.keys)?prevProposal.keys:[...L.keys()]);
+    const target=items.filter(x=>!/^feed: /.test(x.comment)); let heldAdds=0, heldRemovals=0;
+    for (const [k,x] of C) { if (L.has(k)||P.has(k)) target.push(x); else heldAdds++; }
+    for (const [k,x] of L) if (!C.has(k)&&P.has(k)&&target.length<WAF_LIST_MAX) { target.push({ip:x.ip,comment:x.comment}); heldRemovals++; }
+    await env.INTEL.put("waf_sync:proposal",JSON.stringify({at,keys:[...C.keys()]}));
+    const d={...listChangeGuard(live,target),heldAdds,heldRemovals};
+    const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(target.map(x=>listGuardKey(x.ip)).sort().join(","))))).map(x=>x.toString(16).padStart(2,"0")).join("").slice(0,16);
     const result={...common,items:live.length,feeds:feedCounts,delta:d};
     if (!d.additions && !d.removals) return publish({...result,ok:true,state:"verified-unchanged",digest,verifiedAt:at});
     if (!d.allowed) return publish({...result,ok:false,state:"held",error:"Proposed WAF change exceeds its budget or contains a new broad range."});
-    const {result:op}=await api(endpoint,{method:"PUT",body:JSON.stringify(items)});
+    // Keep the list as it stood before this change, so it can be put back exactly (see the runbook).
+    await env.INTEL.put("waf_sync:rollback",JSON.stringify({at,items:live.map(x=>({ip:x.ip,comment:x.comment||""}))}));
+    const {result:op}=await api(endpoint,{method:"PUT",body:JSON.stringify(target)});
     if (!op?.operation_id) return publish({...result,ok:false,state:"failed",error:"Cloudflare did not return a bulk operation ID."});
-    return publish({...result,ok:null,state:"submitted",operationId:op.operation_id,targetDigest:digest,targetItems:items.length});
+    return publish({...result,ok:null,state:"submitted",operationId:op.operation_id,targetDigest:digest,targetItems:target.length,rollbackAt:at});
   } catch { return publish({...common,ok:false,state:"failed",error:"List read or update failed; check Cloudflare operation history."}); }
 }
 
@@ -3090,6 +3152,57 @@ async function loadDashCC(env) {
 
 let ACCESS_ISSUER = "https://jeffthebever.cloudflareaccess.com";
 let ACCESS_AUD = "b936365e372fc34ee638de2a4f9035250f29716c583e6a0a6329ce1870eea3d0";
+// Which Cloudflare Access application protects each hostname, by its audience tag (not secret: it is in every token).
+// A token is trusted only on the hostname of the application it was issued for, so a token from one app (or one a
+// visitor adds to a request to a public site) cannot buy trust anywhere else. KV config:access-apps adds hostnames
+// for new Access apps without a deploy: { "host.example": ["<aud>"] }.
+let ACCESS_APPS = {
+  "kasm.scotthome.xyz": ["da07a08ce37a8ba57f9c2b3014cba0cb87945e03c70111d8c2cb3435ed81ccb0"],
+  "cloud.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "homarr.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "omnitools.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "bentopdf.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "convertx.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "memos.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "excalidraw.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "copyparty.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "code-server.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "beszel.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "uptime-kuma.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "guacamole.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "coolify.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "games.scotthome.xyz": ["db6960b1d4d0b93a2bbddc37fa9dc00a64cc98a7e979f16ac32871e1a40ef896"],
+  "pelican.scotthome.xyz": ["2203444784f3e84a68ea198168d4cc18909e6d7588513c0129eb37c3531cb5ce"],
+  "gw.scotthome.xyz": ["b936365e372fc34ee638de2a4f9035250f29716c583e6a0a6329ce1870eea3d0"],
+  "mail.scotthome.xyz": ["6ef8a1b32102e4c920dc98022e5208f487005237334d12b1a0a1ef60adc73a62"],
+  "links-admin.agentictrader.org": ["792be63e5225fe1b82aaad8aeac6e516fcef037a1cdc10674df0e8090affccb4"],
+  "oci-mcp.agentictrader.org": ["733f278fd2378bd35b99bac5688e351d8affae5bccc56a78928acb244ebfbd6d"],
+  "remoteconnect-chrome.dev": ["ded15c7c406ceb8c8424ff87d7508deaa552e7d795c0bd3cd6af62fc17dc0a43"],
+  "app.agentictrader.org": ["faf9d65681673b34d0276e94e62085edb96bd63e4002fa7d1638314bd721d1d3"],
+  "gta5.remoteconnect-chrome.dev": ["b74ca23f34c7f5bd0278f691cfe0b96a2f03d5f2ddc0593f814109daa90b5cb6"],
+  "minecraft.agentictrader.org": ["92a9ff9ee6d3c110d1a22b655cea37864b1aabd74112310f29afd4621dbe5205"],
+};
+function normalizeAccessApps(v) {
+  const out = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  for (const [host, auds] of Object.entries(v)) {
+    const h = String(host).trim().toLowerCase();
+    if (!/^(\*\.)?[a-z0-9.-]{1,253}$/.test(h)) continue;
+    const list = (Array.isArray(auds) ? auds : [auds]).map(String).filter((a) => /^[0-9a-f]{32,128}$/i.test(a));
+    if (list.length) out[h] = list;
+  }
+  return out;
+}
+let accessAppsExtra = { at: 0, v: {} };
+async function accessAudiencesFor(env, host) {
+  const h = String(host || "").toLowerCase();
+  if (env && env.INTEL && Date.now() - accessAppsExtra.at > 60000) {
+    // A failed read keeps the previous copy; the built-in map always applies.
+    try { accessAppsExtra = { at: Date.now(), v: normalizeAccessApps(await env.INTEL.get("config:access-apps", "json")) }; } catch { accessAppsExtra.at = Date.now(); }
+  }
+  const pick = (m) => m[h] || m["*." + h.split(".").slice(1).join(".")] || [];
+  return [...new Set([...pick(ACCESS_APPS), ...pick(accessAppsExtra.v)])];
+}
 let accessKeys = { at: 0, keys: null, loading: null };
 function accessBytes(s) {
   const b = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4));
@@ -3110,7 +3223,7 @@ async function getAccessKeys() {
   });
   return accessKeys.loading;
 }
-async function verifyAccessJWT(request, { anyAud = false } = {}) {
+async function verifyAccessJWT(request, { anyAud = false, audiences = null } = {}) {
   const token = request.headers.get("cf-access-jwt-assertion") || "";
   const parts = token.split(".");
   if (parts.length !== 3) return false;
@@ -3118,7 +3231,8 @@ async function verifyAccessJWT(request, { anyAud = false } = {}) {
     const header = JSON.parse(new TextDecoder().decode(accessBytes(parts[0])));
     const claims = JSON.parse(new TextDecoder().decode(accessBytes(parts[1])));
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-    const audOk = anyAud ? aud.length > 0 && aud.every((a) => typeof a === "string" && /^[0-9a-f]{32,128}$/i.test(a)) : aud.includes(ACCESS_AUD);
+    const audOk = Array.isArray(audiences) ? audiences.length > 0 && aud.some((a) => audiences.includes(a)) :
+      anyAud ? aud.length > 0 && aud.every((a) => typeof a === "string" && /^[0-9a-f]{32,128}$/i.test(a)) : aud.includes(ACCESS_AUD);
     if (header.alg !== "RS256" || !audOk || claims.iss !== ACCESS_ISSUER) return false;
     if (!claims.exp || Number(claims.exp) * 1000 <= Date.now()) return false;
     if (claims.nbf != null && Number(claims.nbf) * 1000 > Date.now() + 60000) return false;
@@ -3133,31 +3247,37 @@ async function verifyAccessJWT(request, { anyAud = false } = {}) {
 }
 
 // The operator's own Cloudflare Access session. Access authenticates at the edge before this Worker runs, and a
-// signed team token for OPERATOR_EMAIL is the strongest identity the gateway can see. Any Access app audience counts,
-// because every one of them is signed by the same team issuer for the same person.
+// signed team token for OPERATOR_EMAIL is the strongest identity the gateway can see. The token must be for the
+// Access application that protects this hostname: a token minted for another app is not accepted here.
 const operatorTokens = new Map();
 async function verifiedOperator(request, env) {
   const expected = String(env.OPERATOR_EMAIL || "").trim().toLowerCase();
   const token = request.headers.get("cf-access-jwt-assertion") || "";
   if (!expected || token.length < 40 || token.length > 8192) return false;
-  const known = operatorTokens.get(token);
-  if (known) { if (known > Date.now()) return true; operatorTokens.delete(token); }
-  const claims = await verifyAccessJWT(request, { anyAud: true });
+  const host = new URL(request.url).hostname.toLowerCase();
+  const known = operatorTokens.get(host + "|" + token);
+  if (known) { if (known > Date.now()) return true; operatorTokens.delete(host + "|" + token); }
+  const audiences = await accessAudiencesFor(env, host);
+  if (!audiences.length) return false;
+  const claims = await verifyAccessJWT(request, { audiences });
   if (!claims || String(claims.email || "").trim().toLowerCase() !== expected) return false;
   if (operatorTokens.size > 200) operatorTokens.clear();
-  operatorTokens.set(token, Math.min(Number(claims.exp) * 1000, Date.now() + 10 * 60000));
+  operatorTokens.set(host + "|" + token, Math.min(Number(claims.exp) * 1000, Date.now() + 10 * 60000));
   return true;
 }
 const accessTokens = new Map();
-async function accessSignedIn(request) {
+async function accessSignedIn(request, env) {
   const token = request.headers.get("cf-access-jwt-assertion") || "";
   if (token.length < 40 || token.length > 8192) return false;
-  const known = accessTokens.get(token);
-  if (known) { if (known > Date.now()) return true; accessTokens.delete(token); }
-  const claims = await verifyAccessJWT(request, { anyAud: true });
+  const host = new URL(request.url).hostname.toLowerCase();
+  const known = accessTokens.get(host + "|" + token);
+  if (known) { if (known > Date.now()) return true; accessTokens.delete(host + "|" + token); }
+  const audiences = await accessAudiencesFor(env, host);
+  if (!audiences.length) return false;
+  const claims = await verifyAccessJWT(request, { audiences });
   if (!claims || !claims.email) return false;
   if (accessTokens.size > 500) accessTokens.clear();
-  accessTokens.set(token, Math.min(Number(claims.exp) * 1000, Date.now() + 10 * 60000));
+  accessTokens.set(host + "|" + token, Math.min(Number(claims.exp) * 1000, Date.now() + 10 * 60000));
   return true;
 }
 const ownerCleared = new Map();
@@ -3343,7 +3463,10 @@ const overrideCache = new Map();
 async function getOverride(env, ip) {
   const now = Date.now(), c = overrideCache.get(ip);
   if (c && now - c.at < 10000) return c.v && Number(c.v.expiresAt) > now ? c.v : null;
-  const o = await env.INTEL.get("override:" + ip, "json").catch(() => null);
+  let o;
+  try { o = await env.INTEL.get("override:" + ip, "json"); }
+  catch { return c && c.v && Number(c.v.expiresAt) > now ? c.v : knownDeny("override:" + ip, now); }
+  noteDeny("override:" + ip, o && o.action === "block" ? o : null, o ? Number(o.expiresAt) : 0);
   if (overrideCache.size > 5000) overrideCache.clear();
   overrideCache.set(ip, { at: now, v: o });
   return o && Number(o.expiresAt) > now ? o : null;
@@ -3368,6 +3491,27 @@ async function attackModeState(env) {
   attackModeCache = { at: now, v };
   return v;
 }
+// Attack pressure over the last 30 minutes, from logged block and challenge rows grouped by address and host.
+// Addresses are folded into networks (IPv4 address, IPv6 /64) and each network counts for at most 10 requests.
+// Level 2 (every site, all cloud clients blocked) also needs several unrelated providers, so one actor on one
+// network or provider can never put every site into the strictest mode.
+function attackPressure(rows) {
+  const nets = new Map(), orgs = new Set(), byHost = new Map();
+  for (const r of rows || []) {
+    const key = autoKey(String(r.ip || "")); if (!key) continue;
+    nets.set(key, (nets.get(key) || 0) + Math.max(0, Number(r.c) || 0));
+    orgs.add(String(r.asorg || "").trim().toLowerCase() || "unknown");
+    if (r.host) { if (!byHost.has(r.host)) byHost.set(r.host, new Set()); byHost.get(r.host).add(key); }
+  }
+  let w = 0; for (const c of nets.values()) w += Math.min(c, 10);
+  w = Math.round(w);
+  const n = nets.size, o = orgs.size;
+  let level = n >= 45 || w >= 300 ? 2 : n >= 20 || w >= 120 ? 1 : 0;
+  if (level === 2 && o < 5) level = 1;
+  if (level === 1 && n < 3) level = 0;
+  const hosts = [...byHost].filter(([, s]) => s.size >= 8).sort((a, b) => b[1].size - a[1].size).slice(0, 6).map(([h]) => h);
+  return { nets: n, orgs: o, w, level, hosts };
+}
 async function evaluateAttackMode(env) {
   if (!env.DB) return;
   const now = Date.now();
@@ -3377,10 +3521,12 @@ async function evaluateAttackMode(env) {
   // A clean crawler denied by site policy is not an attack. Keep actual probes
   // and legacy security evidence, and cap each attacking IP at 10 requests.
   const attackEvidence = "(COALESCE(coverage_code,'') <> 'url-complete;body-unread-policy-block' OR COALESCE(suspicious,0) = 1)";
-  const w = (await env.DB.prepare("SELECT COUNT(*) ips, COALESCE(SUM(MIN(c, 10)), 0) w FROM (SELECT ip, COUNT(*) c FROM events WHERE action IN ('block','challenge') AND ts > ? AND " + attackEvidence + " AND COALESCE(asorg,'') NOT LIKE '%Anthropic%' GROUP BY ip)").bind(now - 1800e3).first().catch(() => null)) || { ips: 0, w: 0 };
+  // Count attacking networks, not addresses: one IPv6 subscriber can rotate through endless addresses in its own /64.
+  const rows = (await env.DB.prepare("SELECT ip, host, COALESCE(asorg,'') asorg, COALESCE(SUM(weight), COUNT(*)) c FROM events WHERE action IN ('block','challenge') AND ts > ? AND " + attackEvidence + " AND COALESCE(asorg,'') NOT LIKE '%Anthropic%' GROUP BY ip, host LIMIT 20000").bind(now - 1800e3).all().catch(() => ({ results: [] }))).results || [];
+  const w = attackPressure(rows);
   let level = 0, reason = "", hours = 3;
-  if (w.ips >= 45 || w.w >= 300) level = 2; else if (w.ips >= 20 || w.w >= 120) level = 1;
-  if (level) reason = w.ips + " attacking IPs, " + w.w + " weighted requests in 30 min";
+  level = w.level;
+  if (level) reason = w.nets + " attacking networks from " + w.orgs + " providers, " + w.w + " weighted requests in 30 min";
   else {
     const st = await kvJson(env, "status", {});
     const f = st && st.mass_scanner_cidr;
@@ -3396,8 +3542,7 @@ async function evaluateAttackMode(env) {
   if (off && Number(off.until) > now) return;
   let hosts = [];
   if (level) {
-    const hr = (await env.DB.prepare("SELECT host, COUNT(DISTINCT ip) n FROM events WHERE action IN ('block','challenge') AND ts > ? AND " + attackEvidence + " AND COALESCE(asorg,'') NOT LIKE '%Anthropic%' GROUP BY host HAVING n >= 8 ORDER BY n DESC LIMIT 6").bind(now - 1800e3).all().catch(() => ({ results: [] }))).results || [];
-    hosts = hr.map((x) => x.host).filter(Boolean);
+    hosts = w.hosts;
   }
   const keep = active && Number(prev.last) > now - 1800e3 ? Number(prev.level) || 0 : 0;
   const lvl = Math.max(level, keep);
@@ -3433,9 +3578,38 @@ async function getAutoBlock(env, ip) {
     const a = await env.INTEL.get("auto:" + key, { type: "json", cacheTtl: 60 });
     if (a && Number(a.until) > now) v = a;
     // One tenant can control several IPs in a shared /24. Network candidates are never a global deny.
-  } catch {}
+  } catch {
+    // A storage error is not an answer: keep enforcing a block this isolate already knew about, and cache nothing.
+    return knownDeny("auto:" + key, now);
+  }
+  noteDeny("auto:" + key, v, v ? Number(v.until) : 0);
   if (autoCache.size > 2000) autoCache.clear();
   autoCache.set(key, { at: now, v });
+  return v;
+}
+// Last known denies (automatic blocks, block overrides, confirmed bad reputation), used only when a storage read
+// fails. Failing closed on what was already known never invents a new block, so it cannot lock anyone out.
+const denyMemo = new Map();
+function noteDeny(key, v, until) {
+  if (v && until > Date.now()) { if (denyMemo.size > 5000) denyMemo.clear(); denyMemo.set(key, { v, until }); }
+  else denyMemo.delete(key);
+}
+function knownDeny(key, now = Date.now()) {
+  const m = denyMemo.get(key);
+  return m && m.until > now ? m.v : null;
+}
+const repCache = new Map();
+async function getConfirmedRep(env, ip) {
+  const now = Date.now(), c = repCache.get(ip);
+  if (c && now - c.at < 30000) return c.v;
+  let v = null;
+  try {
+    const r = await env.INTEL.get("rep:" + ip, "json");
+    if (Number(r?.score) >= 50) v = r;
+  } catch { return knownDeny("rep:" + ip, now); }
+  noteDeny("rep:" + ip, v, v ? now + 3600e3 : 0);
+  if (repCache.size > 5000) repCache.clear();
+  repCache.set(ip, { at: now, v });
   return v;
 }
 async function learnAuto(env, ip, asorg, reason) {
@@ -4148,6 +4322,10 @@ async function dashboard(request, env, ctx) {
     // A viewer may read intelligence the operator already gathered, but cannot start new provider lookups.
     lookupExternal = await env.INTEL.get("ipintel:v3:" + lookupIp, "json").catch(() => null);
     if (!lookupExternal && !isOperator) return Response.json({ error:"Fresh IP lookups require operator access." }, { status:403, headers:{"cache-control":"no-store"} });
+    // A fresh lookup spends provider quota, so it must come from the dashboard itself, never from another site's
+    // link or image tag riding on the operator's sign-in.
+    const site = request.headers.get("sec-fetch-site"), origin = request.headers.get("origin");
+    if (!lookupExternal && (site ? site !== "same-origin" : !!origin && origin !== url.origin)) return Response.json({ error:"Open the dashboard to look up a new address." }, { status:403, headers:{"cache-control":"no-store"} });
   }
   let analysisIp=null, analysisExternal;
   if (url.pathname === "/api/ip-analysis" && request.method === "POST") {
@@ -4499,7 +4677,7 @@ const gateway = {
     }
     // Anyone else Cloudflare Access has signed in to these apps has already proved who they are, so they are not asked to
     // solve a challenge. Probe, exploit and body checks still apply to them.
-    const accessGuest = !isTrap && await accessSignedIn(request);
+    const accessGuest = !isTrap && await accessSignedIn(request, env);
     const botPolicy = automatedClientPolicy(request);
     // Enforce identified automation before clearance endpoints, a detector pause,
     // cached assets, or decoy selection. Only an explicit operator override can
@@ -4593,7 +4771,9 @@ const gateway = {
     const cachedV = isAsset && !dummyActive ? verdictCache.get(verdictKey) : null;
     // A cached clean score is not proof that a later unverified request is safe.
     // Reuse it only for signed clearance, after checking the current automatic block.
+    // The cached permit also lapses when the threat lists are rebuilt or the address gains confirmed bad reputation.
     if (cachedV && cachedV.until > now0 && !probeLike && !earlyAuto && !overrideForRequest &&
+        cachedV.gen === intel.builtAt && !(await getConfirmedRep(env, ip)) &&
         (request.method === "GET" || request.method === "HEAD") &&
         (await checkPass(env, request, ip) || await checkHuman(env, request, ip))) {
       if (++cachedV.hits <= VERDICT_MAX_HITS) {
@@ -4681,8 +4861,8 @@ const gateway = {
     }
     if (action !== "block" && autoBlock && !(override && override.action === "allow")) { action = "block"; sc.reasons.push("auto-learned block (" + (autoBlock.hits || 1) + "x, " + String(autoBlock.reason || "").slice(0, 80) + ")"); }
     if (action !== "block" && (passed || human) && !(override && override.action === "allow")) {
-      const knownRep=await env.INTEL.get("rep:"+ip,"json").catch(()=>null);
-      if (Number(knownRep?.score)>=50) { action="block"; sc.reasons.push("confirmed reputation remains in force after clearance"); }
+      const knownRep=await getConfirmedRep(env, ip);
+      if (knownRep) { action="block"; sc.reasons.push("confirmed reputation remains in force after clearance"); }
     }
     if (action !== "block" && evidenceForRequest.suspicious && !(override && override.action === "allow")) {
       const cloudClient = !!cf.asOrganization && HOSTING_RE.test(cf.asOrganization);
@@ -4740,7 +4920,10 @@ const gateway = {
         const cloudClient = !!cf.asOrganization && HOSTING_RE.test(cf.asOrganization);
         const navGet = isNav && request.method === "GET";
         if (lvl === 0) {
-          if (sc.score >= 25) { action = "block"; sc.reasons.push(why); }
+          // Overnight strict mode blocks real evidence, not where someone connects from. A page view whose score rests
+          // only on a VPN, iCloud Private Relay or a datacenter network is asked to pass a check instead.
+          const networkOnly = Number.isFinite(sc.nonNetworkScore) && sc.nonNetworkScore < 12;
+          if (sc.score >= 25 && !(navGet && networkOnly)) { action = "block"; sc.reasons.push(why); }
           else if (navGet && sc.score >= 12 && action === "allow") { action = "challenge"; sc.reasons.push(why); }
         } else if (lvl >= 2 && cloudClient && !machine) { action = "block"; sc.reasons.push(why + " (cloud-hosted client)"); }
         else if (sc.score >= (scoped ? 15 : 20)) { action = "block"; sc.reasons.push(why); }
@@ -4791,7 +4974,7 @@ const gateway = {
     record(action, response.status);
     if (action === "allow" && !override && index.available && sc.score < 20 && !probeLike && response.ok) {
       if (verdictCache.size >= VERDICT_MAX) verdictCache.delete(verdictCache.keys().next().value);
-      verdictCache.set(verdictKey, { until: Date.now() + VERDICT_TTL_MS, hits: 0, human, event: { ...baseEvent, reasons: (human ? "verified human browser" : "cached clean verdict"), score: sc.score } });
+      verdictCache.set(verdictKey, { until: Date.now() + VERDICT_TTL_MS, hits: 0, human, gen: index.builtAt, event: { ...baseEvent, reasons: (human ? "verified human browser" : "cached clean verdict"), score: sc.score } });
     }
     const withHuman = maybeInjectHuman(env, request, response, isNav, human);
     return maybeSetDeviceCookie(env, request, withHuman, action, isNav, identity.device);
