@@ -1228,7 +1228,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-11-gateway-security-v7";
+const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v8";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
@@ -1985,7 +1985,9 @@ const ANALYST_PROMPT = "You are the security analyst for one person's small set 
   "that the sites run that software. Do not claim intent, goals, who is behind it, a vulnerability, or a break-in.";
 function acceptableSummary(text) {
   const t = String(text || "");
-  if (!t || t.length > 600 || /\d/.test(t)) return false;
+  // Whole, plain sentences only: a cut-off answer, a list, a quoted instruction or the model talking about the task is refused.
+  if (t.length < 30 || t.length > 400 || /\d/.test(t) || /[\n*#"?`]/.test(t) || !/[.!]$/.test(t) || (t.match(/[.!](?:\s|$)/g) || []).length > 3) return false;
+  if (/\b(?:digits?|numbers?|json|decoyonly|the facts|sentences?)\b/i.test(t)) return false;
   return !/\b(?:goal|intend|intent|aim(?:ed|s)? to|tried to (?:steal|gain|break)|attacker group|hackers? from|vulnerab|compromis|breach|break-?in|succeeded|wordpress (?:sites?|install)|running wordpress)/i.test(t);
 }
 async function investigateWithAI(env, category, facts, fallback, accept = () => true) {

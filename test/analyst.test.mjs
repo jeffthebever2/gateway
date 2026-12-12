@@ -52,7 +52,11 @@ test('blocked scans stay below the text-alert line; anything that reached a real
 test('analyst text that invents numbers, intent or installed software is refused', () => {
   assert.equal(acceptableSummary('Automated scanners looked for leftover config files and admin pages. Everything was stopped before it reached a real site.'), true);
   for (const bad of ['About 269 attempts were blocked.', 'Its goal was to steal credentials.', 'Someone tried to gain account access.',
-    'Bots probed your WordPress sites.', 'This exploited a vulnerability.', '']) assert.equal(acceptableSummary(bad), false, bad);
+    'Bots probed your WordPress sites.', 'This exploited a vulnerability.', '',
+    // Seen live: a model's working notes, and an answer cut off mid-sentence.
+    'Put anything real at risk? "...your actual websites were never put at risk."\n        *   No numbers/digits',
+    'These requests were looking for login pages. Since they only interacted with decoy pages that run no software, nothing real was',
+    'Scanners looked for admin pages. No numbers are given here.']) assert.equal(acceptableSummary(bad), false, bad);
 });
 
 test('a refused answer moves on to the next provider instead of being shown', async () => {
