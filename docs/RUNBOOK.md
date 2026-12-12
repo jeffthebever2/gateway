@@ -66,6 +66,14 @@ as `{ at, items: [{ ip, comment }] }`. To restore it, read that value and send `
 `PUT /accounts/<account>/rules/lists/<WAF_LIST_ID>/items` with an API token that can edit account lists. The next
 sync run then stages any feed changes again from that list.
 
+## A broad range waits for review
+
+The dashboard health card lists each broad feed range (wider than IPv4 /24 or IPv6 /64) that the firewall list update
+held back, with its feed and size. Check that none of your own traffic or services fall inside it, then press
+**Approve**; it is added at the next list update (every 30 minutes). **Withdraw** removes the approval before it is
+added. A range already on the list stays there while its feed still lists it; to remove it at once, put the list back as in
+"Putting the firewall list back", or delete the entry in Cloudflare.
+
 ## A new Cloudflare Access app is not recognised
 
 The operator and signed-in-guest paths only trust an Access token on the hostname of the app it was issued for.

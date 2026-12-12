@@ -175,8 +175,10 @@ trust boundary; cross-zone service callers need an explicit authenticated integr
   within its budget and adds no broad range. A feed address is added only after two consecutive runs propose it and
   removed only after two consecutive runs drop it. A backlog larger than the per-run budget is worked off within the
   budget each run. A new broad range (wider than IPv4 /24 or IPv6 /64, for example a Spamhaus DROP network) is never
-  added automatically: it waits for review and the dashboard health line counts it, while the rest of the list keeps
-  moving. The gateway itself still scores those ranges from the feed. Before each change, the previous list is saved
+  added automatically: it waits for review and the dashboard health card lists it, while the rest of the list keeps
+  moving. The operator can approve a waiting range on the dashboard (`POST /api/waf/approve-wide`, stored in KV
+  `waf_sync:approved_wide`); an approved range goes first at the next list update. Only a range the last update held
+  for review can be approved. The gateway itself still scores those ranges from the feed. Before each change, the previous list is saved
   in KV `waf_sync:rollback` (see the runbook).
   ThreatFox is fetched for the last two days of indicators, which keeps the download inside its size limit.
 - **Feed shrinkage.** A feed that suddenly loses more than 60% of its addresses (85% for lists that swing a lot) is

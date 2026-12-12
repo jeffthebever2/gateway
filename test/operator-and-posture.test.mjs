@@ -217,3 +217,22 @@ test('dashboard health shows firewall list staging and feeds held after a sharp 
   assert.equal(d.sync.delta.heldRemovals, 3);
   assert.deepEqual(d.feed.shrinkHeld, ['ThreatFox']);
 });
+
+test('operator approves a broad range that waits for review, and nothing else', async () => {
+  const h = harness();
+  h.kv.set('waf_sync', JSON.stringify({ at: Date.now(), ok: null, state: 'submitted', items: 6000, delta: { additions: 100, removals: 100, wideAdds: 0, heldWide: 1, budgeted: true, wideRanges: [{ ip: '14.0.0.0/16', feed: 'spamhaus_drop' }] } }));
+  const aud = 'b936365e372fc34ee638de2a4f9035250f29716c583e6a0a6329ce1870eea3d0';
+  const call = async (body, { email } = {}) => h.send('https://gw.example/api/waf/approve-wide', { method: 'POST', body: JSON.stringify(body), headers: { ...browser, 'content-type': 'application/json', origin: 'https://gw.example', 'sec-fetch-site': 'same-origin', 'cf-access-jwt-assertion': await token({ aud, ...(email ? { email } : {}) }) } });
+  assert.equal((await call({ range: '14.0.0.0/16', approve: true }, { email: 'viewer@example.com' })).status, 403, 'a viewer cannot approve');
+  assert.equal((await call({ range: '15.0.0.0/8', approve: true })).status, 409, 'a range that is not waiting cannot be approved');
+  assert.equal((await call({ range: 'nonsense', approve: true })).status, 400);
+  const ok = await call({ range: '14.0.0.0/16', approve: true });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(Object.keys(JSON.parse(h.kv.get('waf_sync:approved_wide')).ranges), ['4:234881024/16']);
+  const health = await (await h.send('https://gw.example/api/health', { headers: { ...browser, accept: 'application/json', 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'cf-access-jwt-assertion': await token({ aud }) } })).json();
+  assert.equal(health.sync.delta.wideRanges[0].range, '14.0.0.0/16');
+  assert.equal(health.sync.delta.wideRanges[0].addresses, 65536);
+  assert.equal(health.sync.approvedWide[0].range, '14.0.0.0/16');
+  assert.equal((await call({ range: '14.0.0.0/16', approve: false })).status, 200);
+  assert.deepEqual(JSON.parse(h.kv.get('waf_sync:approved_wide')).ranges, {});
+});
