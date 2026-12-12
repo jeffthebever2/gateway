@@ -202,3 +202,18 @@ test('overnight strict mode asks a Private Relay or VPN visitor for a check inst
   assert.equal(last?.blobs?.[2], 'challenge', 'action: ' + last?.blobs?.[2] + ' ' + last?.blobs?.[6]);
   assert.match(await r.text(), /cf-turnstile|challenge/i);
 });
+
+test('dashboard health shows firewall list staging and feeds held after a sharp shrink', async () => {
+  const h = harness();
+  h.kv.set('waf_sync', JSON.stringify({ at: Date.now(), ok: true, state: 'verified-unchanged', items: 5900, delta: { additions: 0, removals: 0, wideAdds: 0, heldAdds: 12, heldRemovals: 3, budgeted: false } }));
+  h.kv.set('status', JSON.stringify({ threatfox: { name: 'ThreatFox', ok: false, shrinkHolds: 2 }, feodo: { name: 'Feodo', ok: true, shrinkHolds: 0 } }));
+  h.kv.set('meta', JSON.stringify({ builtAt: Date.now(), live: 30, feeds: 31 }));
+  const jwt = await token({ aud: 'b936365e372fc34ee638de2a4f9035250f29716c583e6a0a6329ce1870eea3d0' });
+  const r = await h.send('https://gw.example/api/health', { headers: { ...browser, accept: 'application/json', 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'cf-access-jwt-assertion': jwt } });
+  assert.equal(r.status, 200);
+  const d = await r.json();
+  assert.equal(d.sync.state, 'verified-unchanged');
+  assert.equal(d.sync.delta.heldAdds, 12);
+  assert.equal(d.sync.delta.heldRemovals, 3);
+  assert.deepEqual(d.feed.shrinkHeld, ['ThreatFox']);
+});
