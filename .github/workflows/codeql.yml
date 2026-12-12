@@ -1,0 +1,69 @@
+# Code scanning in CI. Runs CodeQL's security-and-quality queries on the Worker and on these workflows, keeps the
+# SARIF report as a build artifact, and fails the check when CodeQL finds a security problem rated high or worse.
+# Results are not uploaded here, so this works alongside GitHub's default code scanning setup.
+name: CodeQL
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule: [{ cron: "23 6 * * 1" }]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-and-quality
+          config: |
+            paths-ignore:
+              - node_modules
+              - .wrangler
+      - id: analyze
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}
+          upload: never
+          output: sarif-results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: codeql-${{ matrix.language }}
+          path: sarif-results
+          retention-days: 30
+      - name: Fail on high or critical security findings
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(sarif-results/*.sarif)
+          [ ${#files[@]} -gt 0 ] || { echo "::error::No SARIF output"; exit 1; }
+          total=$(jq -s '[.[].runs[].results[]] | length' "${files[@]}")
+          high=$(jq -r '.runs[] | (.tool.driver.rules // []) as $rules | .results[] | . as $res |
+            ([$rules[] | select(.id == $res.ruleId) | .properties["security-severity"] // "0" | tonumber] | max // 0) as $sev |
+            select($sev >= 7.0) | "\($res.ruleId) \($res.locations[0].physicalLocation.artifactLocation.uri):\($res.locations[0].physicalLocation.region.startLine) sev=\($sev)"' "${files[@]}")
+          echo "CodeQL findings: $total" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.runs[].results[] | "- \(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "${files[@]}" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$high" ]; then
+            echo "$high" | while read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
