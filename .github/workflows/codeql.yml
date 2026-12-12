@@ -63,6 +63,11 @@ jobs:
             select($sev >= 7.0) | "\($res.ruleId) \($res.locations[0].physicalLocation.artifactLocation.uri):\($res.locations[0].physicalLocation.region.startLine) sev=\($sev)"' "${files[@]}")
           echo "CodeQL findings: $total" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.runs[].results[] | "- \(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "${files[@]}" >> "$GITHUB_STEP_SUMMARY"
+          # One annotation with the whole list, so the findings can be read from the check run as well as the summary.
+          list=$(jq -r '.runs[].results[] | "\(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "${files[@]}" | head -200)
+          if [ -n "$list" ]; then
+            printf '::notice title=CodeQL found %s::%s\n' "$total" "$(printf '%s' "$list" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')"
+          fi
           if [ -n "$high" ]; then
             echo "$high" | while read -r line; do echo "::error::$line"; done
             exit 1
