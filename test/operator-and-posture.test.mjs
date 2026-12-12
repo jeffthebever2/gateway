@@ -115,3 +115,41 @@ test('a VPN, proxy or Tor feed hit is enough for a check', () => {
   const self = runSecuritySelfTest();
   assert.equal(self.summary.passed, self.summary.total, JSON.stringify(self.results.filter((r) => !r.passed)));
 });
+
+test('app files in a dot folder are not probes, but secret dot folders still are', async () => {
+  const { isDotFolderAsset, requestEvidence } = await import('../src/worker.js');
+  const ok = (p, m = 'GET') => isDotFolderAsset([p], p, m);
+  for (const p of ['/.cpr/w/util.js', '/.cpr/w/baguettebox.js', '/.cpr/w/browser.css', '/.static/img/logo.svg']) assert.equal(ok(p), true, p);
+  for (const p of ['/.git/config', '/.git/assets/x.js', '/.env.js', '/.aws/credentials', '/.vscode/sftp.json', '/.cpr/w/util.php', '/.well-known/x.js']) assert.equal(ok(p), false, p);
+  assert.equal(ok('/.cpr/w/util.js', 'POST'), false);
+  assert.equal(isDotFolderAsset(['/.git/x.js'], '/%2egit/x.js', 'GET'), false);
+  assert.equal(requestEvidence(new URL('https://files.example/.cpr/w/util.js'), 'GET').probe, false);
+  assert.equal(requestEvidence(new URL('https://files.example/.git/HEAD'), 'GET').probe, true);
+  assert.equal(requestEvidence(new URL('https://files.example/.env'), 'GET').probe, true);
+});
+
+// A background request with no browser fetch headers, sent through a proxy: enough to need a check.
+const xhr = { 'user-agent': browser['user-agent'], accept: 'application/json', 'accept-language': 'en-US', via: '1.1 proxy' };
+
+test('someone else signed in through Access is treated as a checked person, not a stranger', async () => {
+  const stranger = harness();
+  const blocked = await stranger.send('https://app.example/api/data', { headers: xhr });
+  assert.equal(blocked.status, 403, 'an unverified background request from a stranger is still stopped');
+  const h = harness();
+  const jwt = await token({ email: 'guest@example.com' });
+  const r = await h.send('https://app.example/api/data', { headers: { ...xhr, 'cf-access-jwt-assertion': jwt } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(h.origin, ['GET https://app.example/api/data']);
+  const forged = await harness().send('https://app.example/api/data', { headers: { ...xhr, 'cf-access-jwt-assertion': await token({ email: 'guest@example.com', key: otherKeys.privateKey }) } });
+  assert.equal(forged.status, 403, 'a forged session gets nothing');
+});
+
+test('one odd path from a checked person is blocked but does not lock their address out everywhere', async () => {
+  const h = harness();
+  const jwt = await token({ email: 'guest@example.com' });
+  const r = await h.send('https://app.example/.git/HEAD', { headers: { ...browser, 'cf-access-jwt-assertion': jwt } });
+  assert.equal(r.status, 403);
+  assert.deepEqual([...h.kv.keys()].filter((k) => k.startsWith('auto:')), []);
+  const after = await h.send('https://app.example/', { headers: { ...browser, 'cf-access-jwt-assertion': jwt } });
+  assert.equal(after.status, 200, 'their next normal visit still works');
+});

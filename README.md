@@ -128,6 +128,11 @@ trust boundary; cross-zone service callers need an explicit authenticated integr
   session also marks the address as the operator's and lifts an automatic block on it, and automatic blocks are
   never learned for an operator address. Before this, the gateway blocked the operator's own editor, websocket and
   upload traffic as "unverified non-navigation" requests and then spread an automatic block across every site.
+- **Access guests and app files.** Anyone else signed in through Cloudflare Access (a verified token with an email)
+  counts as a checked person, so background app requests are not blocked as "unverified non-navigation". One odd
+  path from a checked person is still blocked on that request but no longer becomes an automatic block on the
+  address across every site. Static files under an app's own dot-folder (for example copyparty's `/.cpr/`) are not
+  treated as probes; secret folders such as `.git`, `.env`, `.aws` and `.ssh` still are.
 - **US-only.** Normal hosts serve only visitors whose Cloudflare country is in `cfg.allowCountries` (default `US`).
   Trap hosts stay open to everyone, and certificate validation is exempt. Set `cfg.countryPolicy` to `"off"` to
   disable it. Country blocks are logged as policy blocks, so clean foreign visitors do not trigger attack mode.

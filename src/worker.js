@@ -57,6 +57,14 @@ function automatedClientPolicy(request) {
   return { blocked: false, reason: "" };
 }
 const PROBE_RE = /(?:^|\/)(?:\.(?!well-known(?:\/|$))[^/]+|wp-(?:admin|login(?:\.php)?|config(?:\.php)?|includes|content)|xmlrpc(?:\.php)?|phpmyadmin|adminer(?:\.php)?|cgi-bin|id_rsa|credentials(?:\.json)?|service-account(?:\.json)?|adminsdk|_environment|_profiler|actuator|server-status|boaform|HNAP1|backup(?:\.[^/]+)?|docker-compose(?:\.(?:ya?ml|json))?|kubeconfig|terraform\.tfstate)(?:\/|$)|\.(?:sql|bak)$|\/(?:etc\/passwd|proc\/self)(?:\/|$)/i;
+// Apps such as Copyparty serve their own scripts and styles from a dot folder (/.cpr/w/ui.css). A static file inside a
+// dot folder is not reconnaissance unless the folder is one scanners hunt for (.git, .env, .aws and the like).
+const SENSITIVE_DOT_RE = /(?:^|\/)\.(?:env|git|svn|hg|bzr|cvs|aws|ssh|gnupg|docker|kube|azure|gcloud|config|vscode|idea|terraform|circleci|github|gitlab|travis|npmrc|yarnrc|pypirc|netrc|pgpass|s3cfg|boto|htaccess|htpasswd|ds_store|bash_history|zsh_history|history|mysql_history|ftpconfig|remote-sync|sftp|composer|dockerenv|well-known)(?:[./_-]|$)/i;
+const DOT_ASSET_RE = /^\/\.[a-z0-9_-]{1,24}\/(?:[a-z0-9_.-]+\/){0,4}[a-z0-9_.-]+\.(?:js|mjs|css|map|png|svg|ico|gif|jpe?g|webp|avif|woff2?|ttf|otf|wasm)$/i;
+function isDotFolderAsset(paths, rawPath, method) {
+  return (method === "GET" || method === "HEAD") && !/%2e|\.\./i.test(rawPath) &&
+    paths.every((path) => DOT_ASSET_RE.test(path) && !SENSITIVE_DOT_RE.test(path));
+}
 const EXPLOIT_RE = /(?:%2e%2e|%252e|\.\.\/|\.\.\\|union(?:%20|\s)+select|(?:<|%3c)script|jndi:|(?:cmd|exec|command|powershell)=|(?:file|gopher|dict):\/\/)/i;
 const PROBE_RE2 = new RegExp("(?:^|\\/)(?:vendor\\/phpunit|phpunit|eval-stdin\\.php|(?:shell|c99|wso|r57|b374k|webshell|cmd|alfa)\\.php|manager\\/html|jmx-console|invoker\\/readonly|solr\\/admin|_ignition|telescope|horizon|setup\\.cgi|login\\.cgi|owa\\/auth|autodiscover\\/autodiscover\\.xml|remote\\/login|dana-na|global-protect|sdk\\/weblanguage|onvif|ctrlt\\/deviceupgrade|gponform|picsdesc\\.xml|stssys\\.htm|console\\/login|jenkins|hudson|struts|druid|nacos|(?:firebase|gcloud|gcp|google|aws|azure|service|svc)[-_]?(?:account|key|keys|credentials|creds|adminsdk|secret|secrets)[^/]{0,24}\\.(?:json|ya?ml)|[\\w.-]{0,30}(?:service[-_]?account|serviceaccount)[\\w.-]{0,24}\\.(?:json|ya?ml)|keyfile\\.json|key\\.json|secrets?\\.(?:json|ya?ml)|\\.php\\d?\\.(?:bak|old|swp|save|txt))(?:\\/|$|\\?)", "i");
 const EXPLOIT_RE2 = new RegExp("(?:['\"][\\s+]*(?:or|and)[\\s+]+['\"\\d\\w]+[\\s+]*=|\\b(?:or|and)[\\s+]+\\d+[\\s+]*=[\\s+]*\\d+|sleep[\\s+]*\\([\\s+]*\\d|benchmark[\\s+]*\\(|waitfor[\\s+]+delay|information_schema|load_file[\\s+]*\\(|into[\\s+]+(?:out|dump)file|\\$\\{[^}]{1,80}\\}|(?:^|[^a-z])(?:eval|system|passthru|shell_exec|base64_decode|assert)[\\s+]*\\(|(?:php|expect|phar|zip):\\/\\/|data:text\\/html|\\/bin\\/(?:ba)?sh|cmd\\.exe|\\b(?:wget|curl)[\\s+]+https?:|%0d%0a|\\bon(?:error|load|mouseover)[\\s+]*=|javascript:|;\\.(?:css|js|png|jpe?g|gif|ico|svg|woff2?)\\b|\\.(?:php|asp|aspx|jsp)(?:;|%00)|(?:allow_url_include|auto_prepend_file)[\\s+]*=)", "i");
@@ -667,12 +675,9 @@ function requestEvidence(url, method) {
     pathKey: rawPath.toLowerCase().replace(/\/{2,}/g, "/").slice(0, 200), suspicious: true,
   };
   const paths = inspectionVariants(rawPath).map((path) => path.replace(/\\/g, "/").replace(/\/{2,}/g, "/"));
-  // These exact Copyparty assets are not reconnaissance just because their prefix starts with a dot.
-  // Keep query inspection, method checks, scoring and Cloudflare Access unchanged.
-  const copypartyAsset = url.hostname === "copyparty.scotthome.xyz" &&
-    (method === "GET" || method === "HEAD") &&
-    /^\/\.cpr\/w\/(?:ui\.css|browser\.css|up2k\.js)$/.test(rawPath);
-  const probe = !copypartyAsset && paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
+  // App files served from a dot folder are not reconnaissance. Query inspection, method checks and scoring still apply.
+  const dotAsset = isDotFolderAsset(paths, rawPath, method);
+  const probe = !dotAsset && paths.some((path) => PROBE_RE.test(path) || PROBE_RE2.test(path) || DISCOVERY_PROBE_RE.test(path));
   const suspiciousText = [...paths, ...inspectionVariants(rawQuery)].some((value) => EXPLOIT_RE.test(value) || EXPLOIT_RE2.test(value));
   return {
     probe, suspiciousText, abnormalMethod, urlTooLong: false,
@@ -1228,7 +1233,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v8";
+const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v9";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
@@ -3147,6 +3152,18 @@ async function verifiedOperator(request, env) {
   operatorTokens.set(token, Math.min(Number(claims.exp) * 1000, Date.now() + 10 * 60000));
   return true;
 }
+const accessTokens = new Map();
+async function accessSignedIn(request) {
+  const token = request.headers.get("cf-access-jwt-assertion") || "";
+  if (token.length < 40 || token.length > 8192) return false;
+  const known = accessTokens.get(token);
+  if (known) { if (known > Date.now()) return true; accessTokens.delete(token); }
+  const claims = await verifyAccessJWT(request, { anyAud: true });
+  if (!claims || !claims.email) return false;
+  if (accessTokens.size > 500) accessTokens.clear();
+  accessTokens.set(token, Math.min(Number(claims.exp) * 1000, Date.now() + 10 * 60000));
+  return true;
+}
 const ownerCleared = new Map();
 // A verified operator visit lifts an automatic block on that address, so one false positive cannot lock Will out
 // of every site for days. Manual block overrides are never touched.
@@ -4558,6 +4575,9 @@ const gateway = {
       }
       return response;
     }
+    // Anyone else Cloudflare Access has signed in to these apps has already proved who they are, so they are not asked to
+    // solve a challenge. Probe, exploit and body checks still apply to them.
+    const accessGuest = !isTrap && await accessSignedIn(request);
     const botPolicy = automatedClientPolicy(request);
     // Enforce identified automation before clearance endpoints, a detector pause,
     // cached assets, or decoy selection. Only an explicit operator override can
@@ -4682,7 +4702,7 @@ const gateway = {
       isAsset || !env.RATE || identityAddress==="" || ip==="0.0.0.0" ? emptyBehavior : env.RATE.get(env.RATE.idFromName(behaviorKey)).observe({ ip, path: evidenceForRequest.pathKey, probe: evidenceForRequest.probe || evidenceForRequest.suspiciousText, host: url.hostname, ua, method: request.method, asset: isAsset }).catch(() => emptyBehavior),
       isAsset || !env.RATE || !identity.key ? emptyBehavior : env.RATE.get(env.RATE.idFromName("fp:" + identity.key)).observe({ ip, path: evidenceForRequest.pathKey, probe: evidenceForRequest.probe || evidenceForRequest.suspiciousText, host: url.hostname, ua, method: request.method, asset: isAsset }).catch(() => emptyBehavior),
       overrideForRequest,
-      checkHuman(env, request, ip),
+      accessGuest || checkHuman(env, request, ip),
       getLearn(env),
       earlyAuto,
     ]);
@@ -4811,7 +4831,11 @@ const gateway = {
     if (action === "challenge" && !(isNav && request.method === "GET")) {
       action = "block"; sc.reasons.push("verification required for unverified non-navigation request");
     }
-    if (action === "block" && !isAsset && !autoBlock && !override) {
+    // One odd path from someone who already passed a check is blocked on its own, but does not lock that address out of
+    // every site: scanners almost never pass a check, and app quirks look like a single probe.
+    const singleSlip = (passed || human) && !isTrap && evidenceForRequest.probe && !evidenceForRequest.suspiciousText &&
+      !evidenceForRequest.abnormalMethod && (behavior.distinctProbes || 0) < 2;
+    if (action === "block" && !isAsset && !autoBlock && !override && !singleSlip) {
       const rs = sc.reasons.map(String);
       if (evidenceForRequest.suspicious || sc.hardBlock || rs.some((r) => /probe path|exploit-like|trap host|listed attacker|multiple distinct probe|URL user-agent|decoy|blocklisted network|spoofed crawler|tripwire|honeypot|cloud-hosted client|block dodging|disguised request|ignoring the challenge/i.test(r))) ctx.waitUntil(learnAuto(env, ip, cf.asOrganization || "", rs.slice(0, 4).join("; ")).catch(() => {}));
     }
@@ -4875,7 +4899,7 @@ const gateway = {
   },
 };
 export default gateway;
-export { acceptableSummary, overnightMode, allowedCountrySet, localHour, score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, jevCheck, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
+export { isDotFolderAsset, accessSignedIn, acceptableSummary, overnightMode, allowedCountrySet, localHour, score, runSecuritySelfTest, requestEvidence, headerSnapshot, tzOffsetMin, tlsFp, normUa, disguiseSignals, d1Weight, sha256Short, classifyAttackEvent, summarizeAttackIncidents, explainAttackIncident, updateThreatMemory, readThreatMemory, campaignConfidence, runIntelligence, testKeys, readIntelligence, intelligenceAction, robustZ, scoreHour, detectPatterns, assessCampaign, matchAdaptivePolicy, redactForInference, investigateWithAI, jevCheck, trainModel, normalizeSettings, activePolicies, visitorTokens, scoreVisitor, learnVisitor, readLearned };
 
 export class RateLimiter extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.events = []; }
