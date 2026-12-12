@@ -150,6 +150,9 @@ trust boundary; cross-zone service callers need an explicit authenticated integr
   path from a checked person is still blocked on that request but no longer becomes an automatic block on the
   address across every site. Static files under an app's own dot-folder (for example copyparty's `/.cpr/`) are not
   treated as probes; secret folders such as `.git`, `.env`, `.aws` and `.ssh` still are.
+  Uploads and app calls from a checked person that the text inspector cannot read (protobuf or gRPC calls such as
+  Memos makes, raw file chunks, compressed bodies, or bodies over 256 KB) reach the app unread; readable JSON, form and
+  text bodies from them are still inspected, and strangers sending the same bodies are still rejected.
 - **US-only.** Normal hosts serve only visitors whose Cloudflare country is in `cfg.allowCountries` (default `US`).
   Trap hosts stay open to everyone, and certificate validation is exempt. Set `cfg.countryPolicy` to `"off"` to
   disable it. Country blocks are logged as policy blocks, so clean foreign visitors do not trigger attack mode.

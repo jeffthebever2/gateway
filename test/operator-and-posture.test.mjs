@@ -236,3 +236,21 @@ test('operator approves a broad range that waits for review, and nothing else', 
   assert.equal((await call({ range: '14.0.0.0/16', approve: false })).status, 200);
   assert.deepEqual(JSON.parse(h.kv.get('waf_sync:approved_wide')).ranges, {});
 });
+
+test('someone signed in through Access can upload files and send binary app calls the inspector cannot read', async () => {
+  const h = harness();
+  const jwt = await token({ email: 'guest@example.com' });
+  const signed = { ...browser, 'sec-fetch-mode': 'cors', 'cf-access-jwt-assertion': jwt };
+  // Memos talks to its server in protobuf; Copyparty and Nextcloud upload raw file chunks.
+  const proto = await h.send('https://app.example/memos.api.InstanceService/GetInstanceSetting', { method: 'POST', body: new Uint8Array([10, 3, 1, 2, 3]), headers: { ...signed, 'content-type': 'application/proto' } });
+  assert.equal(proto.status, 200, 'a protobuf call from a signed-in person reaches the app');
+  const chunk = await h.send('https://app.example/upload', { method: 'PUT', body: new Uint8Array(300 * 1024), headers: { ...signed, 'content-type': 'application/octet-stream', 'content-length': String(300 * 1024) } });
+  assert.equal(chunk.status, 200, 'a large upload from a signed-in person reaches the app');
+  assert.deepEqual(h.origin, ['POST https://app.example/memos.api.InstanceService/GetInstanceSetting', 'PUT https://app.example/upload']);
+  // Readable bodies from a signed-in person are still checked.
+  const attack = await h.send('https://app.example/api/save', { method: 'POST', body: JSON.stringify({ q: "' or 1=1 --" }), headers: { ...signed, 'content-type': 'application/json' } });
+  assert.equal(attack.status, 403, 'an injection in a readable body is still blocked');
+  // A stranger sending the same binary call is still turned away.
+  const stranger = await harness().send('https://app.example/memos.api.InstanceService/GetInstanceSetting', { method: 'POST', body: new Uint8Array([10, 3, 1, 2, 3]), headers: { ...browser, 'sec-fetch-mode': 'cors', 'content-type': 'application/proto' } });
+  assert.equal(stranger.status, 415);
+});
