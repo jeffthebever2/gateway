@@ -1260,7 +1260,7 @@ async function shadowPolicySummary(env) {
   } catch { return {available:false}; }
 }
 
-const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v10";
+const GATEWAY_POLICY_VERSION = "2026-12-12-gateway-security-v11";
 function securityIncident(ev) {
   return ev.suspicious === true || ev.suspicious === 1 ||
     ["block", "challenge", "rate-limit", "reject", "error"].includes(ev.action) ||
