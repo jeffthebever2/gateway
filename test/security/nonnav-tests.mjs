@@ -60,7 +60,8 @@ function fixture({ trap = false, originFailure = false, values = {} } = {}) {
   const f = { ae: [], d1: [], kvWrites: [], origin: [], unexpected: [], logs: [], pending: [], passThrough: 0, originFailure };
   active = f;
   console.error = (...args) => f.logs.push(args.map(String).join(' '));
-  const storage = new Map(Object.entries({ 'config:trap-hosts': trap ? ['trap.example'] : [], ...values }));
+  // Overnight strict mode is tested on its own; keep these results independent of the hour the suite runs.
+  const storage = new Map(Object.entries({ 'config:trap-hosts': trap ? ['trap.example'] : [], cfg: { night: { off: true } }, ...values }));
   f.storage = storage;
   f.env = {
     DASH_HOST: 'dashboard.example', PRO_HOSTS: 'audit.example,trap.example,play.scotthome.xyz',

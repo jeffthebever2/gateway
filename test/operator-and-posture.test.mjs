@@ -29,7 +29,7 @@ function harness() {
     origin.push(r.method + ' ' + r.url);
     return new Response('origin', { status: 200 });
   };
-  const env = { INTEL, COOKIE_SECRET: 'k'.repeat(40), DASH_HOST: 'gw.example', OPERATOR_EMAIL: OPERATOR, ACCESS_ISSUER: ISSUER };
+  const env = { INTEL, COOKIE_SECRET: 'k'.repeat(40), DASH_HOST: 'gw.example', OPERATOR_EMAIL: OPERATOR, ACCESS_ISSUER: ISSUER, ACCESS_APPS: JSON.stringify({ 'app.example': ['a'.repeat(64)], 'code.example': ['a'.repeat(64)], 'other-app.example': ['b'.repeat(64)] }) };
   const send = async (url, { country = 'US', headers = {}, method = 'GET', body, ip = '203.0.113.60' } = {}) => {
     const request = new Request(url, { method, body, headers: { 'cf-connecting-ip': ip, ...headers } });
     Object.defineProperty(request, 'cf', { value: { country, colo: 'ORD', asn: 64500, httpProtocol: 'HTTP/2', tlsVersion: 'TLSv1.3' } });
@@ -152,4 +152,53 @@ test('one odd path from a checked person is blocked but does not lock their addr
   assert.deepEqual([...h.kv.keys()].filter((k) => k.startsWith('auto:')), []);
   const after = await h.send('https://app.example/', { headers: { ...browser, 'cf-access-jwt-assertion': jwt } });
   assert.equal(after.status, 200, 'their next normal visit still works');
+});
+
+test('an Access token is trusted only on the hostname of the app it was issued for', async () => {
+  const xhr = { 'user-agent': 'Mozilla/5.0', 'content-type': 'application/json' };
+  // A real operator token for one app, replayed on another app's hostname or on a public site, earns no pass.
+  for (const url of ['https://other-app.example/api/save', 'https://public-site.example/api/save']) {
+    const h = harness();
+    const r = await h.send(url, { method: 'POST', country: 'DE', body: '{"a":1}', headers: { ...xhr, 'cf-access-jwt-assertion': await token() } });
+    assert.equal(r.status, 403, url);
+    assert.deepEqual(h.origin, [], url);
+  }
+  // The same person with a token for that app's own audience gets through.
+  const h = harness();
+  const ok = await h.send('https://other-app.example/api/save', { method: 'POST', country: 'DE', body: '{"a":1}', headers: { ...xhr, 'cf-access-jwt-assertion': await token({ aud: 'b'.repeat(64) }) } });
+  assert.equal(ok.status, 200);
+});
+
+test('an address on several anonymizer lists is counted once, and a VPN alone is a check, never a block', () => {
+  const full = { ...browser, 'sec-ch-ua': '"Chromium";v="158", "Google Chrome";v="158"', 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': '"Windows"', 'sec-fetch-site': 'none', 'sec-fetch-dest': 'document', 'sec-fetch-user': '?1' };
+  const req = { method: 'GET', url: 'https://app.example/', headers: new Headers(full), cf: { country: 'US', asOrganization: 'Charter Communications Inc', tlsVersion: 'TLSv1.3' } };
+  const src = readFileSync(new URL('../src/worker.js', import.meta.url), 'utf8');
+  const feedIds = [...src.slice(src.indexOf('const FEEDS = ['), src.indexOf('];', src.indexOf('const FEEDS = ['))).matchAll(/\{ id: "([^"]+)"/g)].map((m) => m[1]);
+  const ipInt = (198 << 24 >>> 0) + (51 << 16) + (100 << 8) + 7;
+  const indexFor = (ids) => { const perFeed = []; for (const id of ids) perFeed[feedIds.indexOf(id)] = [ipInt, ipInt]; return { v4: buildIndex(perFeed).index }; };
+  const one = score(req, '198.51.100.7', indexFor(['tor_exit']), false, {});
+  const three = score(req, '198.51.100.7', indexFor(['tor_exit', 'open_proxies', 'vpn_ranges']), false, {});
+  assert.equal(three.threatScore, one.threatScore, 'three anonymizer lists add nothing over one');
+  assert.equal(three.reasons.filter((r) => /VPN, proxy or Tor|reputation hint/.test(r)).length, 1, three.reasons.join('; '));
+  assert.ok(three.score >= 25 && three.score < 70);
+  assert.ok(three.nonNetworkScore < 12, 'nothing but the network counts against this visitor');
+  // A real attacker list next to the VPN list still adds its own, separate evidence.
+  const mixed = score(req, '198.51.100.7', indexFor(['tor_exit', 'nerd_bad', 'bl_apache']), false, {});
+  assert.ok(mixed.threatScore > one.threatScore);
+});
+
+test('overnight strict mode asks a Private Relay or VPN visitor for a check instead of blocking them', async () => {
+  const h = harness();
+  h.kv.set('cfg', JSON.stringify({ night: { start: 0, end: 24 } }));
+  const safari = { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1', accept: 'text/html', 'accept-language': 'en-US', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none' };
+  const request = new Request('https://app.example/', { headers: { 'cf-connecting-ip': '172.225.10.20', ...safari } });
+  Object.defineProperty(request, 'cf', { value: { country: 'US', colo: 'ORD', asn: 36183, asOrganization: 'Akamai Technologies, Inc.', httpProtocol: 'HTTP/2', tlsVersion: 'TLSv1.3' } });
+  const ae = [];
+  const env = { INTEL: { get: async (k, t) => h.kv.has(k) ? (t === 'json' ? JSON.parse(h.kv.get(k)) : h.kv.get(k)) : null, put: async () => {}, delete: async () => {}, list: async () => ({ keys: [] }) }, COOKIE_SECRET: 'k'.repeat(40), DASH_HOST: 'gw.example', REQ: { writeDataPoint: (p) => ae.push(p) } };
+  const waiting = [];
+  const r = await gateway.fetch(request, env, { waitUntil: (p) => waiting.push(p), passThroughOnException() {} });
+  await Promise.allSettled(waiting);
+  const last = ae.at(-1);
+  assert.equal(last?.blobs?.[2], 'challenge', 'action: ' + last?.blobs?.[2] + ' ' + last?.blobs?.[6]);
+  assert.match(await r.text(), /cf-turnstile|challenge/i);
 });

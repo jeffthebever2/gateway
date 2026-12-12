@@ -58,3 +58,17 @@ verified cached page may remain visible for up to 60 seconds.
 
 For an intended UI change, review the new fragments and deploy their matching digests in Worker source. Access checks
 also protect the built-in fallback. Do not move the trusted manifest into KV or accept a mismatch automatically.
+
+## Putting the firewall list back
+
+Each change the gateway makes to the Cloudflare IP list first saves the previous list in KV `waf_sync:rollback`
+as `{ at, items: [{ ip, comment }] }`. To restore it, read that value and send `items` unchanged to
+`PUT /accounts/<account>/rules/lists/<WAF_LIST_ID>/items` with an API token that can edit account lists. The next
+sync run then stages any feed changes again from that list.
+
+## A new Cloudflare Access app is not recognised
+
+The operator and signed-in-guest paths only trust an Access token on the hostname of the app it was issued for.
+After adding an Access app, add its hostname and audience tag (Zero Trust > Access > Applications > the app's
+overview) to KV `config:access-apps`, for example `{ "new.example.com": ["<audience tag>"] }`, or to `ACCESS_APPS`
+in `src/worker.js` with the next change.
