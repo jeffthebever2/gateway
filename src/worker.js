@@ -435,7 +435,7 @@ async function updateFeeds(env) {
     const t0 = Date.now();
     try {
       if (f.fmt === "threatfox" && !env.THREATFOX_AUTH_KEY) throw new Error("THREATFOX_AUTH_KEY not configured");
-      const res = f.urls ? await fetchMulti(f.urls) : await fetch(f.url, f.fmt === "threatfox" ? { method: "POST", headers: { "user-agent": "scotthome-threat-gateway/2.0 (+security@agentictrader.org)", accept: "application/json", "content-type": "application/json", "Auth-Key": env.THREATFOX_AUTH_KEY }, body: JSON.stringify({ query: "get_iocs", days: 7 }), cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(8000) } : { headers: { "user-agent": "scotthome-threat-gateway/2.0 (+security@agentictrader.org)" }, cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(8000) });
+      const res = f.urls ? await fetchMulti(f.urls) : await fetch(f.url, f.fmt === "threatfox" ? { method: "POST", headers: { "user-agent": "scotthome-threat-gateway/2.0 (+security@agentictrader.org)", accept: "application/json", "content-type": "application/json", "Auth-Key": env.THREATFOX_AUTH_KEY }, body: JSON.stringify({ query: "get_iocs", days: 2 }), cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(8000) } : { headers: { "user-agent": "scotthome-threat-gateway/2.0 (+security@agentictrader.org)" }, cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(8000) });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const body = await boundedFeedText(res, f.maxBytes);
       const text = f.id === "spamhaus_drop_v6" ? [...body.matchAll(/"cidr":"([^"]+)"/g)].map((m) => m[1]).join(String.fromCharCode(10)) : body;
@@ -1499,7 +1499,21 @@ async function syncWafList(env) {
     for (const [k,x] of C) { if (L.has(k)||P.has(k)) target.push(x); else heldAdds++; }
     for (const [k,x] of L) if (!C.has(k)&&P.has(k)&&target.length<WAF_LIST_MAX) { target.push({ip:x.ip,comment:x.comment}); heldRemovals++; }
     await env.INTEL.put("waf_sync:proposal",JSON.stringify({at,keys:[...C.keys()]}));
-    const d={...listChangeGuard(live,target),heldAdds,heldRemovals};
+    let d={...listChangeGuard(live,target),heldAdds,heldRemovals};
+    // Over budget but with no broad range: move towards the target by at most the budget per run instead of holding
+    // forever while the feeds keep moving. Stale entries leave first so a full list has room for new ones.
+    if (!d.allowed && d.wideAdds===0 && live.length && target.length) {
+      const liveKeys=new Set(live.map(x=>listGuardKey(x.ip)).filter(Boolean)), targetKeys=new Set(target.map(x=>listGuardKey(x.ip)).filter(Boolean));
+      const pendingDrops=[...liveKeys].filter(k=>!targetKeys.has(k)), pendingAdds=target.filter(x=>!liveKeys.has(listGuardKey(x.ip)));
+      // Share the budget between both directions, giving any unused share to the other.
+      let nDrop=Math.min(pendingDrops.length,Math.ceil(d.limit/2));
+      const nAdd=Math.min(pendingAdds.length,d.limit-nDrop,Math.max(0,WAF_LIST_MAX-(live.length-nDrop)));
+      nDrop=Math.min(pendingDrops.length,d.limit-nAdd);
+      const dropKeys=new Set(pendingDrops.slice(0,nDrop)), adds=pendingAdds.slice(0,nAdd);
+      const step=live.filter(x=>!dropKeys.has(listGuardKey(x.ip))).map(x=>({ip:x.ip,comment:x.comment||""})).concat(adds).slice(0,WAF_LIST_MAX);
+      target.length=0; target.push(...step);
+      d={...listChangeGuard(live,target),heldAdds,heldRemovals,budgeted:true};
+    }
     const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(target.map(x=>listGuardKey(x.ip)).sort().join(","))))).map(x=>x.toString(16).padStart(2,"0")).join("").slice(0,16);
     const result={...common,items:live.length,feeds:feedCounts,delta:d};
     if (!d.additions && !d.removals) return publish({...result,ok:true,state:"verified-unchanged",digest,verifiedAt:at});

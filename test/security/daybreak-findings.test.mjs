@@ -277,3 +277,21 @@ test('#11 a fresh IP lookup must come from the dashboard page itself',async()=>{
   const res2=await worker.dashboard(mk({origin:'https://evil.example'}),{OPERATOR_EMAIL:'operator@example.invalid',INTEL:kv},{waitUntil(){}});
   assert.equal(res2.status,403);
 });
+test('#3 a large firewall-list backlog moves within its budget each run instead of stalling',async()=>{
+  const now=Date.now();
+  const kv=store({status:JSON.stringify({spamhaus_drop:{ok:true,fetchedAt:now},feodo:{ok:true,fetchedAt:now},threatfox:{ok:true,fetchedAt:now}})});
+  const feed=(ips)=>{const a=new Uint32Array(ips.length*2);ips.forEach((n,i)=>{a[i*2]=n;a[i*2+1]=n;});return a.buffer;};
+  const live=[];for(let i=0;i<500;i++)live.push({ip:'11.0.'+(i>>8)+'.'+(i&255),comment:'feed: threatfox'});
+  const fresh=[];for(let i=0;i<500;i++)fresh.push(0x0c000000+i);
+  kv.data.set('feed:spamhaus_drop',feed([0x0d000001]));kv.data.set('feed:feodo',feed([0x0d000002]));kv.data.set('feed:threatfox',feed(fresh));
+  kv.data.set('waf_sync:proposal',JSON.stringify({keys:fresh.concat([0x0d000001,0x0d000002]).map(n=>'4:'+n+'/32')}));
+  const puts=[];const orig=globalThis.fetch;
+  globalThis.fetch=async(u,init={})=>{if(init.method==='PUT'){puts.push(JSON.parse(init.body));return Response.json({success:true,result:{operation_id:'op'}});}
+    return Response.json({success:true,result:live,result_info:{cursors:{}}});};
+  try{
+    const r=await worker.syncWafList({CF_OPS_TOKEN:'t',WAF_LIST_ID:'l',INTEL:kv});
+    assert.equal(r.state,'submitted');assert.equal(r.delta.budgeted,true);
+    assert(r.delta.additions+r.delta.removals<=r.delta.limit,'within budget: '+JSON.stringify(r.delta));
+    assert(r.delta.additions>0&&r.delta.removals>0);
+  } finally { globalThis.fetch=orig; }
+});
