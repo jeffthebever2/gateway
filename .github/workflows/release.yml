@@ -50,11 +50,16 @@ jobs:
         if: inputs.traffic != '100'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          RELEASE_TRAFFIC: ${{ inputs.traffic }}
         run: |
           set -euo pipefail
+          case "$RELEASE_TRAFFIC" in
+            10|50) ;;
+            *) echo 'Invalid staged release traffic percentage' >&2; exit 1 ;;
+          esac
           OLD=$(npx wrangler deployments status --json | jq -r '.versions[0].version_id')
           NEW=$(npx wrangler versions upload --keep-vars --message "release ${GITHUB_SHA::7}" 2>&1 | tee /dev/stderr | grep -oE 'Worker Version ID: [0-9a-f-]+' | awk '{print $4}')
           test -n "$OLD" && test -n "$NEW"
-          P=${{ inputs.traffic }}
+          P="$RELEASE_TRAFFIC"
           npx wrangler versions deploy "$NEW@$P%" "$OLD@$((100-P))%" -y --message "staged ${P}% ${GITHUB_SHA::7}"
           echo "New version $NEW now gets $P% of traffic (old $OLD keeps the rest)." >> "$GITHUB_STEP_SUMMARY"
