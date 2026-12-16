@@ -270,7 +270,8 @@ try {
     assert.equal(await mod.checkPass(f.env, request(undefined, { headers: { cookie: 'gw_pass=' + pass } }), clientIp), true);
     assert.equal(f.turnstile.length, 1); assert.equal(f.origin.length, 0);
     assert.deepEqual(f.turnstile[0], { method: 'POST', body: { secret: f.env.TURNSTILE_SECRET, response: 'offline-token', remoteip: clientIp } });
-    assert.equal(requestEvents(f).filter(p => p.blobs[2] === 'verified').length, 1);
+    assert.deepEqual(requestEvents(f).filter(p => p.blobs[2] === 'verified').map(p => p.blobs[1]), ['/protected']);
+    assert.deepEqual(f.d1.filter(event => event.action === 'verified').map(event => event.path), ['/protected']);
   });
 
   await test('verification keeps hostname/action checks and safe redirect behavior', async () => {

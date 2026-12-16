@@ -148,6 +148,36 @@ test('operator dashboard visit still marks the owner address',async()=>{
   await Promise.all(pending);
   assert(kv.writes.some(([key])=>key==='owner:8.8.4.4'));
 });
+
+test('dashboard settings reject oversized or malformed bodies without changing protection', async () => {
+  const cfg = { private: ['internal.example'], countryPolicy: 'on' };
+  const kv = store({ cfg, learn: { private: cfg.private } });
+  const env = { OPERATOR_EMAIL: 'operator@example.invalid', INTEL: kv };
+  const ctx = { waitUntil() {} };
+  const post = (route, body) => {
+    const req = new Request('https://dashboard.example' + route, {
+      method: 'POST', body,
+      headers: { 'cf-connecting-ip': '8.8.8.8', origin: 'https://dashboard.example', 'content-type': 'application/json' },
+    });
+    Object.defineProperty(req, 'cf', { value: { colo: 'IAD', asn: 64500, httpProtocol: 'HTTP/2' } });
+    return worker.dashboard(req, env, ctx);
+  };
+  for (const route of ['/api/config', '/api/attack-mode', '/api/detector-pause', '/api/override']) {
+    const oversized = await post(route, JSON.stringify({ padding: 'x'.repeat(4096) }));
+    assert.equal(oversized.status, 413, route);
+    assert.equal(oversized.headers.get('cache-control'), 'no-store');
+    assert.equal((await post(route, '{')).status, 400, route);
+  }
+  assert.equal((await post('/api/config', '{}')).status, 400);
+  assert.deepEqual(kv.writes.filter(([key]) => !key.startsWith('owner:')), []);
+
+  const updated = await post('/api/config', JSON.stringify({ private: [] }));
+  assert.equal(updated.status, 200);
+  assert.deepEqual(await updated.json(), { private: [] });
+  assert.deepEqual(JSON.parse(kv.data.get('cfg')), { ...cfg, private: [] });
+  assert.deepEqual(JSON.parse(kv.data.get('learn')), { private: [] });
+});
+
 test('automatic SMS prompt carries only fixed categories, never the path, network or User-Agent',async()=>{
   let prompt='';
   const env={RATE:{idFromName:x=>x,get:()=>({reserveInference:async()=>true})},AI:{async run(_,input){prompt=JSON.stringify(input.messages);return {response:'Someone is probing for leaked secrets.'};}}};
