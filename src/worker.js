@@ -562,21 +562,8 @@ async function checkHuman(env, request, ip) {
   return (await hmac(env.COOKIE_SECRET, "human|" + m[1] + "|" + bind)) === m[2];
 }
 async function boundedBody(request, limit) {
-  if (Number(request.headers.get("content-length")) > limit || !request.body) return null;
-  const reader = request.body.getReader();
-  const chunks = []; let used = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      used += value.byteLength;
-      if (used > limit) { await reader.cancel(); return null; }
-      chunks.push(value);
-    }
-  } catch { return null; }
-  const out = new Uint8Array(used); let offset = 0;
-  for (const c of chunks) { out.set(c, offset); offset += c.byteLength; }
-  return out;
+  const { bytes } = await readInspectionBody(request, limit);
+  return bytes ?? null;
 }
 function turnstileMatches(result, request, action) {
   return result?.success === true && result.hostname === new URL(request.url).hostname && result.action === action;
@@ -705,14 +692,14 @@ function cancelInspectionBody(request) {
   try { if (request.body && !request.body.locked) void request.body.cancel().catch(() => {}); } catch {}
 }
 
-async function readInspectionBody(request) {
+async function readInspectionBody(request, limit = INSPECTION_BODY_BYTES) {
   const lengthHeader = request.headers.get("content-length");
   const declaredLength = lengthHeader === null ? null : /^\d+$/.test(lengthHeader) ? Number(lengthHeader) : NaN;
   if (declaredLength !== null && (!Number.isSafeInteger(declaredLength) || declaredLength < 0)) {
     cancelInspectionBody(request);
     return { status: 400, reason: "invalid-content-length" };
   }
-  if (declaredLength !== null && declaredLength > INSPECTION_BODY_BYTES) {
+  if (declaredLength !== null && declaredLength > limit) {
     cancelInspectionBody(request);
     return { status: 413, reason: "body-too-large" };
   }
@@ -729,7 +716,7 @@ async function readInspectionBody(request) {
       if (result.done) { finished = true; break; }
       if (!(result.value instanceof Uint8Array)) return { status: 400, reason: "invalid-body-stream" };
       used += result.value.byteLength;
-      if (used > INSPECTION_BODY_BYTES) return { status: 413, reason: "body-too-large" };
+      if (used > limit) return { status: 413, reason: "body-too-large" };
       chunks.push(result.value);
     }
     if (declaredLength !== null && declaredLength !== used) return { status: 400, reason: "body-length-mismatch" };
@@ -1187,13 +1174,17 @@ async function verify(request, env, ip, ctx) {
   const form = await new Response(data, { headers: { "content-type": request.headers.get("content-type") || "" } }).formData().catch(() => null);
   const token = form?.get("cf-turnstile-response");
   if (typeof token !== "string" || !token || token.length > 2048) return new Response("Verification token required", { status: 400, headers: noStore });
-  let ret = "/";
+  let returnPath = "/", returnSearch = "";
   try {
     const raw = String(form.get("return") || "/");
     const base = new URL(request.url);
     const dest = new URL(raw, base);
-    if (raw.startsWith("/") && dest.origin === base.origin && !dest.pathname.startsWith("//")) ret = dest.pathname + dest.search;
+    if (raw.startsWith("/") && dest.origin === base.origin && !dest.pathname.startsWith("//")) {
+      returnPath = dest.pathname;
+      returnSearch = dest.search;
+    }
   } catch {}
+  const ret = returnPath + returnSearch;
   const body = new FormData();
   body.append("secret", env.TURNSTILE_SECRET);
   body.append("response", token);
@@ -1204,7 +1195,7 @@ async function verify(request, env, ip, ctx) {
   const pass = await makePass(env, ip);
   noteVisitor(ctx, env, request, ip, 0);
   const cf = request.cf || {};
-  logEvent(ctx, env, { ts: Date.now(), ip, country: cf.country || "", asn: cf.asn || 0, asorg: cf.asOrganization || "", host: new URL(request.url).hostname, path: ret.slice(0, 200), ua: (request.headers.get("user-agent") || "").slice(0, 200), score: 0, action: "verified", reasons: "turnstile solved", weight: 1, ...cfIntel(request), mitigationSource: "Cloudflare Turnstile · verified" });
+  logEvent(ctx, env, { ts: Date.now(), ip, country: cf.country || "", asn: cf.asn || 0, asorg: cf.asOrganization || "", host: new URL(request.url).hostname, path: returnPath.slice(0, 200), ua: (request.headers.get("user-agent") || "").slice(0, 200), score: 0, action: "verified", reasons: "turnstile solved", weight: 1, ...cfIntel(request), mitigationSource: "Cloudflare Turnstile · verified" });
   return new Response(null, { status: 303, headers: { ...noStore, location: ret, "set-cookie": `gw_pass=${pass}; Path=/; Max-Age=${PASS_HOURS * 3600}; Secure; HttpOnly; SameSite=Lax` } });
 }
 
@@ -4338,6 +4329,9 @@ const ATTACK_INTELLIGENCE_PANEL = String.raw`<style id="gateway-analyst-style">
 })();
 </script>`;
 
+const DASHBOARD_SETTINGS_PATHS = new Set(["/api/config", "/api/attack-mode", "/api/detector-pause", "/api/override"]);
+const DASHBOARD_SETTINGS_BODY_LIMIT = 4096;
+
 async function dashboard(request, env, ctx) {
   const dashboardIp = resolveGatewayClient(request).ip;
   if (!dashboardIp) return clientIdentityResponse();
@@ -4392,14 +4386,28 @@ async function dashboard(request, env, ctx) {
     if (apiHits > apiLimit) return Response.json({ error: "Dashboard API rate limit exceeded." }, { status: 429, headers: { "retry-after": "60", "cache-control": "no-store" } });
   }
 
+  let settings;
+  if (request.method === "POST" && DASHBOARD_SETTINGS_PATHS.has(url.pathname)) {
+    const { bytes, status } = await readInspectionBody(request, DASHBOARD_SETTINGS_BODY_LIMIT);
+    const headers = { "cache-control": "no-store" };
+    if (status) {
+      const error = status === 413 ? "Settings request too large." : "Could not read settings request.";
+      return Response.json({ error }, { status, headers });
+    }
+    settings = bytes ? itParse(new TextDecoder().decode(bytes), null) : null;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+      return Response.json({ error: "Send a JSON settings object." }, { status: 400, headers });
+    }
+  }
+
   if (url.pathname === "/api/key-test" && request.method === "POST") return Response.json(await testKeys(env), { headers:{"cache-control":"no-store"} });
   if (url.pathname === "/api/detector-pause" && request.method === "POST") {
-    const body = await request.json().catch(() => null);
-    if (!PRO_HOSTS.has(body?.host) || ![0,15,30].includes(body?.minutes)) return Response.json({ error:"Choose the public app and 0, 15, or 30 minutes." }, { status:400, headers:{"cache-control":"no-store"} });
+    const { host, minutes } = settings;
+    if (!PRO_HOSTS.has(host) || ![0,15,30].includes(minutes)) return Response.json({ error:"Choose the public app and 0, 15, or 30 minutes." }, { status:400, headers:{"cache-control":"no-store"} });
     const cfg = await kvJson(env, "cfg", {}), next = { ...(cfg.detectorOff||{}) };
-    if (body.minutes) next[body.host] = Date.now() + body.minutes * 60000; else delete next[body.host];
+    if (minutes) next[host] = Date.now() + minutes * 60000; else delete next[host];
     await env.INTEL.put("cfg", JSON.stringify({ ...cfg, detectorOff:next }));
-    return Response.json({ host:body.host, resumeAt:next[body.host]??null, state:"saved; edge policy unchanged" }, { headers:{"cache-control":"no-store"} });
+    return Response.json({ host, resumeAt:next[host]??null, state:"saved; edge policy unchanged" }, { headers:{"cache-control":"no-store"} });
   }
   if (url.pathname === "/api/waf/approve-wide" && request.method === "POST") {
     const answer=(body,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store"}});
@@ -4506,7 +4514,20 @@ async function dashboard(request, env, ctx) {
     if (result.state==="reported") return answer({state:"reported"});
     return answer({state:result.state,error:result.status===429?"AbuseIPDB rate-limited the request.":result.status?"AbuseIPDB did not confirm acceptance (HTTP "+result.status+").":"Submission could not be confirmed. Check My Reports before retrying."},502);
   }
-  if (url.pathname === "/api/config" && request.method === "POST") { const b = await request.json().catch(() => ({})); const priv = (Array.isArray(b.private) ? b.private : []).map(String).filter((h) => /^[a-z0-9.-]{3,100}$/.test(h)).slice(0, 20); const cfg = await kvJson(env, "cfg", {}); await env.INTEL.put("cfg", JSON.stringify({ ...cfg, private: priv.filter(h => !PRO_HOSTS.has(h)) })); const l = await kvJson(env, "learn", {}); l.private = priv.filter(h => !PRO_HOSTS.has(h)); await env.INTEL.put("learn", JSON.stringify(l)); learnCache = { at: 0, v: null }; return Response.json({ private: l.private }, { headers: { "cache-control": "no-store" } }); }
+  if (url.pathname === "/api/config" && request.method === "POST") {
+    const headers = { "cache-control": "no-store" };
+    if (!Array.isArray(settings.private)) {
+      return Response.json({ error: "Send a private host list." }, { status: 400, headers });
+    }
+    const privateHosts = settings.private.map(String).filter(h => /^[a-z0-9.-]{3,100}$/.test(h)).slice(0, 20)
+      .filter(h => !PRO_HOSTS.has(h));
+    const cfg = await kvJson(env, "cfg", {});
+    await env.INTEL.put("cfg", JSON.stringify({ ...cfg, private: privateHosts }));
+    const learn = await kvJson(env, "learn", {});
+    await env.INTEL.put("learn", JSON.stringify({ ...learn, private: privateHosts }));
+    learnCache = { at: 0, v: null };
+    return Response.json({ private: privateHosts }, { headers });
+  }
   if (url.pathname === "/api/learn" && request.method === "POST") return Response.json(await learnFromTraffic(env), { headers: { "cache-control": "no-store" } });
   if (url.pathname === "/api/drill" && request.method === "POST") {
     const r = runSecuritySelfTest();
@@ -4522,10 +4543,10 @@ async function dashboard(request, env, ctx) {
       return Response.json({ active: live, mode: live ? m : null, pausedUntil: o && Number(o.until) > nowA ? Number(o.until) : null }, { headers: { "cache-control": "no-store" } });
     }
     if (request.method === "POST") {
-      const b = await request.json().catch(() => null);
-      if (!b || typeof b.on !== "boolean") return Response.json({ error: "Send {on:true|false}." }, { status: 400 });
-      if (b.on) {
-        const hours = Math.min(12, Math.max(1, Number(b.hours) || 3));
+      const { on, hours: requestedHours } = settings;
+      if (typeof on !== "boolean") return Response.json({ error: "Send {on:true|false}." }, { status: 400 });
+      if (on) {
+        const hours = Math.min(12, Math.max(1, Number(requestedHours) || 3));
         await env.INTEL.put("attack:mode", JSON.stringify({ until: nowA + hours * 3600e3, reason: "turned on manually", since: nowA, last: nowA, level: 2, hosts: [], manual: true }), { expirationTtl: hours * 3600 + 3600 });
         await env.INTEL.delete("attack:off").catch(() => {});
       } else {
@@ -4533,14 +4554,13 @@ async function dashboard(request, env, ctx) {
         await env.INTEL.put("attack:off", JSON.stringify({ until: nowA + 2 * 3600e3 }), { expirationTtl: 2 * 3600 + 600 });
       }
       attackModeCache = { at: 0, v: null };
-      return Response.json({ ok: true, on: b.on }, { headers: { "cache-control": "no-store" } });
+      return Response.json({ ok: true, on }, { headers: { "cache-control": "no-store" } });
     }
   }
   if (url.pathname === "/api/override" && request.method === "POST") {
-    const b = await request.json().catch(() => null);
-    const ip = canonicalClientIp(typeof b?.ip === "string" ? b.ip.trim() : null);
-    const action = b && b.action;
-    const ttl = Number(b && b.ttl);
+    const ip = canonicalClientIp(typeof settings.ip === "string" ? settings.ip.trim() : null);
+    const { action } = settings;
+    const ttl = Number(settings.ttl);
     if (!ip || !isPublicLookupIp(ip) || !["allow", "block"].includes(action) || !([900, 3600, 86400].includes(ttl) || (ttl === 0 && action === "block"))) return Response.json({ error: "Invalid override. Use a public IP, allow/block, and a 15-minute, 1-hour, or 24-hour TTL." }, { status: 400 });
     const override = { ip, action, expiresAt: ttl === 0 ? 4102444800000 : Date.now() + ttl * 1000, permanent: ttl === 0, createdAt: Date.now() };
     await env.INTEL.put("override:" + ip, JSON.stringify(override), ttl === 0 ? undefined : { expirationTtl: ttl });
