@@ -2167,7 +2167,7 @@ async function testKeys(env) {
     if (c.provider) await gate.recordProvider(c.provider, result.ok).catch(() => {});
     return { name:c.name, ...result };
   }));
-  results.push({ name:"Sendblue (texts)", ok:null, detail:"not tested: a test would send a real text", limits:[] });
+  results.push({ name:"Bark (encrypted push)", ok:null, detail:"not tested: a test would send a real push", limits:[] });
   return { at:Date.now(), results };
 }
 const KEY_TEST_PANEL = "<script>(" + function keyTest() {
@@ -2282,7 +2282,7 @@ async function huntThreats(env, settings, now) {
     if (settings.alerts && a.risk >= 70 && now - alerted > IT_DAY && env.RATE) {
       const gate = env.RATE.get(env.RATE.idFromName("alerts:global"));
       if (await gate.reserveIncident("campaign-intelligence", now).catch(() => false)) {
-        if (await sendSendblue(env, "Gateway campaign, risk " + a.risk + "/100: " + fallback).then(() => true, () => false)) alerted = now;
+        if (await sendBark(env, "Gateway campaign, risk " + a.risk + "/100: " + fallback).then(() => true, () => false)) alerted = now;
       }
     }
     out.push({ id:c.id, signature:deferred ? "" : a.signature, updated:now, objective:a.objective, risk:a.risk, confidence:a.confidence, summary:summary.text, source:summary.source, facts:JSON.stringify(a.facts), alerted });
@@ -2557,11 +2557,11 @@ async function readIntelligence(env, now = Date.now()) {
   const mem = await env.DB.prepare("SELECT (SELECT value FROM tm_state WHERE key='cursor') AS c, (SELECT MAX(rowid) FROM events) AS n").first().catch(() => null);
   const backlog = mem ? (Number(mem.c) > Number(mem.n) ? 0 : Math.max(0, (Number(mem.n) || 0) - (Number(mem.c) || 0))) : null;
   const seen = ai?.providers ? Object.entries(ai.providers).filter(([, p]) => p.lastOk === true).map(([n]) => n) : [];
-  const textsReady = !!(env.SENDBLUE_API_KEY_ID && env.SENDBLUE_API_SECRET && env.SENDBLUE_ALERT_TO);
+  const textsReady = barkReady(env);
   const readiness = [
     { name:"Mode", state:settings.adaptiveMode === "off" ? "wait" : "ok", detail:settings.adaptiveMode === "shadow" ? "Practice: it proposes and tests blocks but stops nothing." : settings.adaptiveMode === "enforce" ? "On: approved blocks are live." : "Off: nothing is proposed." },
     { name:"Rule approval", state:"ok", detail:"Every rule needs replay, shadow testing, JEV AI approval, and your activation." },
-    { name:"Texts", state:settings.alerts && !textsReady ? "bad" : settings.alerts ? "ok" : "wait", detail:settings.alerts ? (textsReady ? "You get a text for serious attack groups, once a day each." : "Texts are on but the text service is not set up.") : "Texts are off." },
+    { name:"Push alerts", state:settings.alerts && !textsReady ? "bad" : settings.alerts ? "ok" : "wait", detail:settings.alerts ? (textsReady ? "You get an encrypted push for serious attack groups, once a day each." : "Push alerts are on but Bark is not configured.") : "Push alerts are off." },
     { name:"AI helpers", state:!env.AI?.gateway ? "bad" : seen.length ? "ok" : "wait", detail:seen.length ? "Answered today: " + seen.join(", ") : "None has answered yet today. Use Test all keys in Technical details." },
     { name:"Catching up", state:backlog === null ? "wait" : backlog < 200 ? "ok" : "wait", detail:backlog === null ? "Unknown." : backlog < 200 ? "Reading records as they arrive." : backlog.toLocaleString("en-US") + " older records still to read." },
     { name:"Checks running", state:!run ? "wait" : now - run.at > 75 * 60000 || run.failed.length ? "bad" : "ok", detail:!run ? "Not run yet." : run.failed.length ? "Failed: " + run.failed.join(", ") : "Last ran " + Math.round((now - run.at) / 60000) + " min ago." },
@@ -2953,7 +2953,7 @@ main{max-width:1320px;margin:0 auto;padding:24px 28px 48px;display:flex;flex-dir
 .modal{position:fixed;inset:0;z-index:20;background:rgba(15,23,42,.48);padding:24px;overflow:auto}.modal[hidden]{display:none}.modalbox{max-width:1000px;margin:4vh auto;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 20px 70px rgba(0,0,0,.25);padding:20px}.modalhead{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:16px}.modalhead h2{margin:2px 0 0;font-size:20px}.detailgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:16px}.detailbox{border:1px solid var(--line);border-radius:10px;padding:12px}.detailbox h3{margin:0 0 8px;font-size:13px}.detailbox p{margin:4px 0;color:var(--ink2)}.ai-skeleton{min-height:52px;border-radius:8px;background:linear-gradient(90deg,var(--grid),var(--card),var(--grid));background-size:200% 100%;animation:aiPulse 1.4s linear infinite;color:var(--ink2);padding:12px}.ai-skeleton span{display:inline-block;animation:aiDots 1.2s steps(3,end) infinite}@keyframes aiPulse{to{background-position:-200% 0}}@keyframes aiDots{0%{opacity:.35}50%{opacity:1}100%{opacity:.35}}.detailbox .big{font-size:22px;color:var(--ink);font-weight:600}.detaillist{margin:0;padding-left:18px;color:var(--ink2)}.detailtable{max-height:300px;overflow:auto}.sourcebar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 </style></head><body>
 <header><div><h1>Threat Gateway</h1><p>Cloudflare edge protection across your four zones · upstream WAF blocks happen before this Worker and will not appear in this table</p></div>
-<div class="controls"><div class="seg" role="group" aria-label="Time range"><button data-r="24h" aria-pressed="true">24 hours</button><button data-r="7d" aria-pressed="false">7 days</button></div><button class="btn" id="poll">Poll feeds now</button><button class="btn" id="smsTest">Send simulated attack SMS</button><span class="muted" id="upd">Loading…</span></div></header>
+<div class="controls"><div class="seg" role="group" aria-label="Time range"><button data-r="24h" aria-pressed="true">24 hours</button><button data-r="7d" aria-pressed="false">7 days</button></div><button class="btn" id="poll">Poll feeds now</button><button class="btn" id="smsTest">Simulate attack (no push)</button><span class="muted" id="upd">Loading…</span></div></header>
 <main>
 <section class="kpis" id="kpis"></section>
 <section class="row r2">
@@ -3513,15 +3513,29 @@ async function getOverride(env, ip) {
   return o && Number(o.expiresAt) > now ? o : null;
 }
 
-async function sendSendblue(env, content) {
-  if (!env.SENDBLUE_API_KEY_ID || !env.SENDBLUE_API_SECRET || !env.SENDBLUE_ALERT_TO) throw new Error("Sendblue secrets are not configured");
-  const payload = { number: env.SENDBLUE_ALERT_TO, content: String(content).slice(0, 1000) };
-  if (env.SENDBLUE_FROM_NUMBER) payload.from_number = env.SENDBLUE_FROM_NUMBER;
-  const res = await fetch("https://api.sendblue.co/api/send-message", { method: "POST", headers: { "sb-api-key-id": env.SENDBLUE_API_KEY_ID, "sb-api-secret-key": env.SENDBLUE_API_SECRET, "content-type": "application/json" }, body: JSON.stringify(payload) });
-  const text = await res.text();
-  if (!res.ok) throw new Error("Sendblue HTTP " + res.status + ": " + text.slice(0, 180));
-  return { status: res.status, body: text.slice(0, 240) };
+function barkReady(env) {
+  return Boolean(env.BARK_PUBLISH_URL && env.BARK_PUBLISH_AUTH && env.BARK_DEVICE_KEY && env.BARK_ENCRYPTION_KEY && env.BARK_ENCRYPTION_KEY.length === 32);
 }
+async function sendBark(env, content) {
+  if (!barkReady(env)) throw new Error("Bark secrets are not configured");
+  const endpoint = new URL(env.BARK_PUBLISH_URL);
+  if (endpoint.protocol !== "https:" || endpoint.hostname !== "bark.scotthome.xyz" || !endpoint.pathname.endsWith("/push")) throw new Error("Invalid Bark endpoint");
+  const body = String(content).slice(0, 1000);
+  const level = /^THREAT GATEWAY ERRORS:|^ATTACK MODE ON, level [2-9]/.test(body) ? "critical" : /^Threat Gateway morning report:|^ATTACK MODE OFF:/.test(body) ? "active" : "timeSensitive";
+  const group = "Threat Gateway";
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(env.BARK_ENCRYPTION_KEY), {name:"AES-GCM"}, false, ["encrypt"]);
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(9)))).replaceAll("+","-").replaceAll("/","_");
+  const payload = JSON.stringify({title:"Threat Gateway",body,group,level,sound:level==="critical"?"alarm":"minuet",url:"https://gw.scotthome.xyz"});
+  const bytes = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv:enc.encode(nonce)},key,enc.encode(payload)));
+  const cipher = btoa(String.fromCharCode(...bytes));
+  const res = await fetch(endpoint.href, {method:"POST",headers:{"Authorization":env.BARK_PUBLISH_AUTH,"Content-Type":"application/json","User-Agent":"ScottHome-ThreatGateway-Notification/1.0"},body:JSON.stringify({device_key:env.BARK_DEVICE_KEY,ciphertext:cipher,iv:nonce,level,ttl:86400}),signal:AbortSignal.timeout(15000)});
+  if (!res.ok) throw new Error("Bark HTTP "+res.status);
+  const result = await res.json();
+  if (result.code !== 200) throw new Error("Bark rejected submission");
+  return {status:res.status,body:"Bark accepted encrypted notification"};
+}
+
 // Attack mode: automatic stricter fallback while nobody is watching. State lives in KV "attack:mode" and expires on its own.
 let attackModeCache = { at: 0, v: null };
 async function attackModeState(env) {
@@ -3576,7 +3590,7 @@ async function evaluateAttackMode(env) {
   if (!reason) {
     if (active && Number(prev.level) >= 1 && now - Number(prev.last || prev.since) > 45 * 60e3) {
       await env.INTEL.delete("attack:mode").catch(() => {});
-      try { await sendSendblue(env, "ATTACK MODE OFF: the attack has been quiet for 45 minutes, so the gateway is back to normal thresholds. gw.scotthome.xyz"); } catch {}
+      try { await sendBark(env, "ATTACK MODE OFF: the attack has been quiet for 45 minutes, so the gateway is back to normal thresholds. gw.scotthome.xyz"); } catch {}
     }
     return;
   }
@@ -3591,7 +3605,7 @@ async function evaluateAttackMode(env) {
   if (!active || lvl > (Number(prev.level) || 0)) {
     const scope = lvl >= 2 ? "every site" : hosts.length ? hosts.join(", ") : "all sites";
     const msg = lvl === 0 ? "ATTACK MODE ON (feeds stale): stricter thresholds for " + hours + "h." : "ATTACK MODE ON, level " + lvl + ": " + reason + ". Challenging every visitor on " + scope + ", blocking score 15+" + (lvl >= 2 ? " and all cloud-hosted clients" : "") + ". Auto-ends after 45 quiet minutes. gw.scotthome.xyz";
-    try { await sendSendblue(env, msg); } catch {}
+    try { await sendBark(env, msg); } catch {}
   }
 }
 /* ---------- Self-learning shared blocklist + live reputation ---------- */
@@ -3877,7 +3891,7 @@ async function morningDigest(env) {
   let text = "";
   try { const ai = await meteredAI(env, "emerging", { messages: [{ role: "system", content: "You write a short morning security text message for a website owner. Plain English, at most 55 words, no markdown, no emojis. Say how many requests were blocked and anything notable. Use only the facts given and do not invent anything." }, { role: "user", content: redactForInference(facts) }], max_tokens: 130 }); text = String((ai && ai.response) || "").trim(); } catch {}
   if (text.length < 20) text = "Blocked " + blocked.n + " requests from " + blocked.ips + " IPs and challenged " + chal.n + " in the last 24h. " + honey + " honeypot logins captured. Attack mode: " + (mode ? "on" : "off") + ".";
-  await sendSendblue(env, "Threat Gateway morning report: " + text.slice(0, 430));
+  await sendBark(env, "Threat Gateway morning report: " + text.slice(0, 430));
   await env.INTEL.put("digest:last", today, { expirationTtl: 172800 });
 }
 /* ---------- Bypass-attempt detection: block dodging, disguised requests, ignoring the challenge ---------- */
@@ -3941,13 +3955,13 @@ function alertText(i, summary) {
   return status + " " + (i.ip || "?") + " (" + [i.country, i.asorg].filter(Boolean).join(", ") + ") on " + i.host + ". " + summary + " Gateway score " + (i.score != null ? i.score : "?") + "/100. gw.scotthome.xyz";
 }
 function queueSendblueAlert(env, ctx, host, reason, info) {
-  if (!env.RATE || !env.SENDBLUE_API_KEY_ID || !env.SENDBLUE_API_SECRET || !env.SENDBLUE_ALERT_TO) return;
+  if (!env.RATE || !barkReady(env)) return;
   ctx.waitUntil((async () => {
     const now = Date.now(), gate = env.RATE.get(env.RATE.idFromName("gateway-alert-budget-v1"));
     const ok = await gate.reserveIncident(host, now).catch(() => false);
     if (!ok) return;
     let state = "accepted";
-    try { const i = info ? { ...info, host } : { host, reasons: reason }; await sendSendblue(env, alertText(i, await attackSummary(env, i))); }
+    try { const i = info ? { ...info, host } : { host, reasons: reason }; await sendBark(env, alertText(i, await attackSummary(env, i))); }
     catch { state = "submission-failed"; }
     await env.INTEL.put("alert:last", JSON.stringify({host, reason, state, at:now}),{expirationTtl:7*86400}).catch(() => {});
   })().catch(() => {}));
@@ -4584,7 +4598,7 @@ async function healthCheck(env) {
     const last = Number(await env.INTEL.get("health:alerted")) || 0;
     if (now - last > 6 * 3600e3) {
       await env.INTEL.put("health:alerted", String(now), { expirationTtl: 86400 });
-      try { await sendSendblue(env, "THREAT GATEWAY ERRORS: " + errors30m + " gateway errors in the last 30 min. Check the threat-gateway Worker logs; failed security checks now return a local error."); } catch {}
+      try { await sendBark(env, "THREAT GATEWAY ERRORS: " + errors30m + " gateway errors in the last 30 min. Check the threat-gateway Worker logs; failed security checks now return a local error."); } catch {}
     }
   }
   return health;
